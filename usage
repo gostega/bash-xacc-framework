@@ -1,0 +1,69 @@
+#!/bin/bash
+
+##
+# During development, this file is sourced by the main script when running
+# It will also be included in the compiled script.
+##
+
+##
+# Help text
+##
+__usage="
+tl;dr
+    Copy this script to an EC2 instance with the approprite role allocated, then run 'main.sh -i \$accountsfile' where accountsfile is the path to the list of accounts over which to iterate.
+    E.g. 'bash main.sh -i ./in/rnd.csv'.
+    It's recommended to run once first with --dry-run (-d) or --preview (-p) to check everything is as expected.
+
+FULL OPTIONS
+  [-d | --dryrun | ENV_DRYRUN=[yes|true]]
+    Runs the script without actually running the commands that change anything.
+    Uses: debugging errors, double checking arguments, generating commands to run manually.
+
+  [-p | --preview]
+    Runs through list of accounts without attempting AWS commands.
+
+  [-i | --input-file 'path']
+    Takes a path to a csv file with a list of accounts over which to iterate.
+    If not supplied, input file defaults to ./in/accounts.csv
+    E.g. main.sh -i ./in/rnd.csv
+
+  [PLANNED] [-t | --test word|list of space separated words (no quotes)]
+    Takes a set of one or more accounts and runs against those only.
+    E.g. bash main.sh -y -p -t rwahs 'Atlas of Environmental Health' Audit 'Log archive'
+
+  [--version]
+    Print the current version.
+
+  [-y|--yes-to-all]
+    Approve all prompts such as 'We're going to delete all json files, do you want to proceed?'
+
+## Environment variables (might be converted to cli args later)
+
+  QUIET_CLEANUP     [Default: 'true']       Suppresses some of the cleanup messages. Set to 'false' to see additional messaging.
+
+  ENV_PROFILE       [Default: none]         Supply a profile to use for auth (only required if not running on EC2 instance with role assigned)
+
+## Environment variables inherited from imported libraries (bash_log_library and bash_debug_library)
+
+  ENV_LOGLEVEL      [Default: 'error']      The level of logging to printout to the screen. Options [DEBUG|VERBOSE|INFO|WARN|ERROR]
+
+  ENV_LOGMODE       [Default: 'FULL']       The style in which to print logs. Options [FULL(*default)|MODERATE|MINIMAL|RAW]
+
+  ENV_DEBUGMODE     [Default: 'SIMPLE']     The style in which to print debug info. Options [ALL|HIGH|DETAIL(*default)|SIMPLE|LITE]
+
+  ENV_DEBUGLEVEL    [Default: 'debug1']     The depth of debug (verbosity) to printout. Options [debug1|debug2|debug3|debug4|debug5|debug6]
+                                            Use higher levels to get more info such as notification of leaving a function.
+                                            Levels 4-6 are extremely verbose and usually reserved for debugging the debug library itself.
+
+For more detail see the README in the project repository.
+
+Report bugs or request improvements:    https://github.com/gostega/xacc-framework/issues
+Script home page:                       https://github.com/gostega/xacc-framework
+"
+__usage_deploy="
+Nothing here yet. Update ./usage
+"
+
+__usage_compile="
+Nothing here yet. Update ./usage
+"

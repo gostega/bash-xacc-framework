@@ -1,0 +1,21 @@
+name: release
+
+# Build the single-file library with compiler.sh and attach it to the release.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write   # required for `gh release upload`
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile single-file library
+        run: bash compiler.sh
+      - name: Attach xacc_library.sh to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" xacc_library.sh --clobber
