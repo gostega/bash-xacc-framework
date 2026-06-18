@@ -1,3 +1,12 @@
+## 1.10.0 - feature and dev release [2026-06-18]
+
+- feat: [`bootstrap.sh`, `roles_helper_functions.sh`] add `--gen-aws-config [source-profile]` (`GenerateAwsConfig`) to emit the central hop plus one `xacc-<accountid>` profile per managed account, so the aws cli chains the central -> child assumption natively and you don't re-paste credentials each time. Credential-source-agnostic: the `source-profile` you point it at can be IAM access keys, an SSO profile, env credentials, or an instance role — the accounts do not need to share an Organization, Control Tower, or SSO
+- dev: local integration testing against a Floci emulator — `tests/test_bootstrap_floci.sh` spins up its own pinned Floci (>= 1.5.21, for STS account-id support), runs the full bootstrap flow (`--init`, `--create-child-role`, `--test-all`) with no real AWS and no risk, switching accounts via the 12-digit `AWS_ACCESS_KEY_ID`; logs to `out/`, restores any real `./in` config, and skips if docker is absent
+- refactor: [`roles_helper_functions.sh`] remove superseded duplicate functions `AttachPermsPolicyToCentralRole` and `CreateRoleInChildAccountAndAttachPolicy` (forks of bootstrap's `AttachPolicyToCentralRole` / `CreateChildRole`), plus the two EC2-inventory generators only they used (`GetPermsPolicyJSON_EC2_List_Describe`, `GetTrustPolicyJSON_AllowAssumeRole_SpecificAccount`) — ~236 lines
+- fix: [`roles_helper_functions.sh`] point remaining inventory-flavoured defaults at `XACC_CENTRAL_ACCOUNT_ID` instead of the `222222222222` placeholder, with `:?` fail-loud guards; fix a copy-paste comment on `GetPermsPolicyJSON_FullAdmin`
+- test: add `tests/test_gen_aws_config.sh` covering `GenerateAwsConfig` output
+- doc: [README] add an auditor note (this repo is a library — uncalled functions are API surface, not dead code), a "Building your own least-privilege role" section preserving the reusable policy templates, document `GetTrustPolicyJSON_EC2_Service` (run from EC2 via IMDS), and document the `~/.aws/config` role-chaining workflow (any credential source, no Control Tower/SSO required)
+
 ## 1.9.0 - feature release [2026-06-16]
 
 - feat: generate `xacc_library.sh` in CI and attach it to GitHub releases (`.github/workflows/release.yml`); the compiled artifact is no longer committed to the repo

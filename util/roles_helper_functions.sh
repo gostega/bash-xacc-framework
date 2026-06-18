@@ -374,41 +374,16 @@ XACC () {
 }
 
 ##
-# Function to return json for a permissions policy
-# granting List* and Describe* on EC2
-##
-# shellcheck disable=SC2120 # shellcheck complaining no arguments are passed because the BashDebug references arguments ($*) so just disabling the warning
-GetPermsPolicyJSON_EC2_List_Describe() {
-  [[ $(type -t "BashDebug") == function ]] && BashDebug "$*" # standard debug header for all functions
-
-  local json
-  json=$(cat << HERE
-{
-    "Version": "2012-10-17",
-    "Statement": [
-        {
-            "Sid": "VisualEditor0",
-            "Effect": "Allow",
-            "Action": "ec2:List*",
-            "Resource": "*"
-        },
-        {
-            "Sid": "VisualEditor1",
-            "Effect": "Allow",
-            "Action": "ec2:Describe*",
-            "Resource": "*"
-        }
-    ]
-}
-HERE
-  )
-  echo "$json"
-
-}
-
-##
 # Function to return json for a trust policy
 # allowing the AWS EC2 service to assume the role.
+#
+# Purpose: mints the trust policy for an EC2 instance-profile role, so you can run
+#   xacc/bootstrap from an EC2 instance and let it authenticate via IMDS. That way you
+#   don't have to paste SSO creds or keep long-lived keys around, and the credentials
+#   rotate themselves. The instance role then becomes the principal that assumes the
+#   central xacc role. Pairs nicely with CheckEC2Instance.
+#   Note: this is library API, so it won't have a caller inside this repo. That's expected.
+#   See README "Building your own least-privilege role".
 ##
 # shellcheck disable=SC2120 # shellcheck complaining no arguments are passed because the BashDebug references arguments ($*) so just disabling the warning
 GetTrustPolicyJSON_EC2_Service() {
@@ -437,7 +412,7 @@ HERE
 
 ##
 # Function to return json for a permissions policy
-# granting List* and Describe* on EC2
+# granting full admin (all actions on all resources)
 ##
 GetPermsPolicyJSON_FullAdmin() {
   [[ $(type -t "BashDebug") == function ]] && BashDebug "$*" # standard debug header for all functions
@@ -545,38 +520,6 @@ HERE
 
 }
 
-##
-# Function to return json for a Trust policy
-# allowing a specific account ID to assume this role
-##
-GetTrustPolicyJSON_AllowAssumeRole_SpecificAccount() {
-  [[ $(type -t "BashDebug") == function ]] && BashDebug "$*" # standard debug header for all functions
-
-  local accountid
-  local json
-
-  accountid=${1:?"${FUNCNAME[0]} requires an accountid as \$1!"}
-
-  json=$(cat << HERE
-{
-    "Version": "2012-10-17",
-    "Statement": [
-        {
-            "Effect": "Allow",
-            "Principal": {
-                "AWS": "arn:aws:iam::${accountid}:root"
-            },
-            "Action": "sts:AssumeRole",
-            "Condition": {}
-        }
-    ]
-}
-HERE
-  )
-  echo "$json"
-
-}
-
 ###########################################################################
 # FUNCTION:
 #   CheckRoleExists
@@ -630,177 +573,6 @@ OutputToJson() {
     [[ $(type -t "LogError") == function ]] && LogError "$message" || 1>&2 echo "$0: $message"
     return 66
   fi
-}
-
-###########################################################################
-# FUNCTION:
-#   AttachPermsPolicyToCentralRole
-# ILLUSTRATION:
-#   central role <- inline permissions policy -> assume child account role
-#       ^--------------------^ this function attaches these
-# DESCRIPTION:
-#   Generate the permissions policy to place onto the central account role
-#   The policy is the same for every account except for the account id
-# INPUTS
-#     all inputs are optional with the following exception:
-#     if child_policy_arn is not provided, child_account_id and child_policy_name must both be provided so that the arn can be constructed
-#
-#   child_account_id:   the account id for the child account to be referenced in the policy
-#     example: 123456789876
-#   central_role_arn:   the arn for the role to which this policy should be attached
-#     defaults to:  arn:aws:iam::222222222222:role/devops-inventory-role
-# OUTPUTS
-#   none
-# RETURN CODES
-#   0       success
-#   other   some error resulting from operations, most likely from aws cli
-#--------------------------------------------------------------------------
-AttachPermsPolicyToCentralRole () {
-  [[ $(type -t "BashDebug") == function ]] && BashDebug "$*" # standard debug header for all functions
-
-  ##
-  # Prep variables
-  ##
-  # setup folders
-  json_outdir="./out/json_policies"
-  test -d "$json_outdir" || mkdir -p "${json_outdir}"
-  # child account stuff
-  child_account_id=${child_account_id:-"123456789"}
-  child_policy_name=${child_policy_name:-"devops-inventory-allow-EC2-read-from-ops-acc"}
-  child_policy_arn=${child_policy_arn:-"arn:aws:iam::$child_account_id:role/$child_policy_name"}
-  # central account stuff
-  central_role_arn=${central_role_arn:-"arn:aws:iam::222222222222:role/devops-inventory-role"}
-  role_name=${role_name:-"devops-inventory-role"}
-  policy_name=${policy_name:-"devops-ec2-inv-allow-ops-assume-${child_account_id}"}
-  policy_output_file=${policy_output_file:-"${json_outdir}/$policy_name.json"}
-
-  ##
-  # Generate the policy
-  ##
-  # generate json
-  perms_policy=$(cat << HERE
-{
-    "Version": "2012-10-17",
-    "Statement": [
-        {
-            "Sid": "VisualEditor0",
-            "Effect": "Allow",
-            "Action": "sts:AssumeRole",
-            "Resource": [
-                "$child_policy_arn"
-            ]
-        }
-    ]
-}
-HERE
-  )
-
-  # output the policy json to file to supply to --policy-document later
-  if ! OutputToJson "$perms_policy" "$policy_output_file"; then
-    return $?
-  fi
-  # echo "$perms_policy" > $policy_output_file
-  # if [[ "$perms_policy" != "$(cat $policy_output_file)" ]]; then
-  #   message="Something went wrong - the policy we generated isn't matching what we wrote to $policy_output_file"
-  #   [[ $(type -t "LogError") == function ]] && LogError "$message" || echo "$0: $message"
-  #   return 66
-  # fi
-
-  ##
-  # Apply the policy to the role
-  ##
-  # generate the command
-  command="aws iam put-role-policy --role-name $role_name --policy-name $policy_name --policy-document $policy_output_file"
-  # run the command (using the DryRun helper function if present)
-  [[ $(type -t "DryRun") == function ]] && DryRun "$command" || { echo "$0: running: $command"; eval "$command"; }
-
-}
-
-###########################################################################
-# FUNCTION:
-#   CreateRoleInChildAccountAndAttachPolicy
-# ILLUSTRATION:
-#   central role <- inline permissions policy -> assume child account role
-#                             this function creates this ^-------^-------^
-# DESCRIPTION:
-#   Generate the permissions policy to place onto the child account role
-#   The policy is the same for every account since it is just referencing
-#   the central account.
-#   The role name is also the same for every account.
-# USAGE:
-#   1. Authenticate to AWS (e.g. by exporting temporary access creds as environment variables)
-#   2. source this script (source roles_helper_functions.sh)
-#   3. Run this function (CreateRoleInChildAccountAndAttachPolicy)
-#   4. Proceed to the next account (repeat steps 1-3)
-# INPUTS
-#   none
-# OUTPUTS
-#   arn for the created role. This needs to be saved to use with the other function, attach policy to central role.
-# RETURN CODES
-#   0       success
-#   other   some error resulting from operations, most likely from aws cli
-#--------------------------------------------------------------------------
-CreateRoleInChildAccountAndAttachPolicy () {
-
-  [[ $(type -t "BashDebug") == function ]] && BashDebug "$*" # standard debug header for all functions
-
-  # setup folders
-  json_outdir="./out/json_policies"
-  test -d "$json_outdir" || mkdir -p "${json_outdir}"
-  # role & account details
-  role_name="devops-inventory-allow-EC2-read-from-ops-acc" # this doesn't change
-  # trust policy stuff
-  trust_policy_name=${trust_policy_name:-"devops-inventory-allow-ops-assume"} # this also doesn't change
-  trust_policy_output_file=${trust_policy_output_file:-"${json_outdir}/trust_policy_$trust_policy_name.json"} # therefore this also doesn't change
-  # perms policy stuff
-  perms_policy_name=${perms_policy_name:-"devops-inventory-allow-EC2-read"} # this also doesn't change
-  perms_policy_output_file=${perms_policy_output_file:-"${json_outdir}/perms_policy_$perms_policy_name.json"} # therefore this also doesn't change
-
-  ##
-  # Generate the trust policy
-  # 222222222222 is the Operations account
-  ##
-  # generate json
-  ops_account_id="222222222222"
-  trust_policy_json=$(GetTrustPolicyJSON_AllowAssumeRole_SpecificAccount $ops_account_id)
-
-  # output the policy json to supply to --policy-document later
-  if ! OutputToJson "$trust_policy_json" "$trust_policy_output_file"; then
-    return $?
-  fi
-
-  ##
-  # Generate the permissions policy allowing the role to Describe* and List* EC2
-  ##
-  # generate json
-  perms_policy_json=$(GetPermsPolicyJSON_EC2_List_Describe)
-
-  # output the policy json to file to supply to --policy-document later
-  if ! OutputToJson "$perms_policy_json" "$perms_policy_output_file"; then
-    return $?
-  fi
-
-  ##
-  # Create the role using the trust policy json file
-  ##
-  # TODO: logic to check if role already exists
-  command="aws iam create-role --role-name $role_name --assume-role-policy-document file://$trust_policy_output_file"
-  1>&2 echo "Attempting '$command'"
-  # gather the response in a variable to stop the operation pausing (only applies on successful creation - aws returns some json describing the new role)
-  response=$(eval $command 2>"./out/errors/role-setup_${role_name}_$current_account_id.log")
-  current_account_id=${child_account_id:-$(aws sts get-caller-identity | jq .Account -r)}
-  new_role_arn="arn:aws:iam::$current_account_id:role/$role_name"
-
-  # output the results to json (for future review or troubleshooting)
-  echo "$response" > "./out/results/${role_name}_${current_account_id}.json"
-  # and output stdout (for use by other functions on the pipeline)
-  echo "$new_role_arn"
-
-  # Attach the inline permissions policy to the role
-  command="aws iam put-role-policy --role-name $role_name --policy-name $perms_policy_name --policy-document file://$perms_policy_output_file"
-  1>&2 echo "Attempting '$command'"
-  eval $command 2>"./out/errors/role-setup_${role_name}_$current_account_id.log"
-
 }
 
 ###########################################################################
@@ -1062,6 +834,64 @@ AssumeXACCChild () {
     return $?
   fi
 
+}
+
+###########################################################################
+# FUNCTION:
+#   GenerateAwsConfig
+# DESCRIPTION:
+#   Emit ~/.aws/config profile blocks for the whole xacc role chain to stdout.
+#   The aws cli can chain role assumption natively, via role_arn + source_profile,
+#   so `aws --profile xacc-<accountid> ...` does the central -> child assumption for
+#   you, the same as the XACC and Assume* functions do by hand, but without re-pasting
+#   credentials each time.
+#   This emits only the chain (the central hop and one profile per managed account).
+#   It does NOT assume how you authenticate to the central account: the source_profile
+#   it references is yours to define, using whatever credentials you have for that
+#   account (IAM access keys, an SSO profile, environment credentials, an instance
+#   role). The accounts do not need to share an AWS Organization, Control Tower, or
+#   SSO; they only need the trust into the central account that the bootstrapper sets up.
+#   This doesn't modify deployed roles/trust/policies, it's just an additional
+#   method of doing things.
+# USAGE:
+#   GenerateAwsConfig [source-profile] [region]
+#   Review the output, then append to your config:
+#     bash bootstrap.sh --gen-aws-config >> ~/.aws/config
+# INPUTS:
+#   $1  [optional] source profile name: the profile that authenticates you to the
+#       central account, which you define yourself (DEFAULT: xacc-central-base)
+#   $2  [optional] region (DEFAULT: ap-southeast-2)
+# REQUIRES (from environment / bootstrap.env):
+#   XACC_CENTRAL_ACCOUNT_ID, XACC_CENTRAL_ROLE_ARN, MANAGED_ACCOUNTS[]
+# OUTPUTS:
+#   [stdout]  the profile blocks (clean - all logs go to stderr)
+#--------------------------------------------------------------------------
+GenerateAwsConfig() {
+  [[ $(type -t "BashDebug") == function ]] && BashDebug "$*" # standard debug header for all functions
+
+  local source_profile region
+  source_profile=${1:-xacc-central-base}
+  region=${2:-ap-southeast-2}
+
+  cat <<EOF
+# The '$source_profile' profile (the source_profile below) is the one that authenticates
+# you to the central account ($XACC_CENTRAL_ACCOUNT_ID). Define it yourself, using whatever
+# credentials you have for that account: IAM access keys in ~/.aws/credentials, an SSO
+# profile, environment credentials, or an instance role. The accounts do not need to share
+# an Organization, Control Tower, or SSO; only the trust into the central account that the
+# bootstrapper sets up.
+
+[profile xacc-central]
+role_arn = ${XACC_CENTRAL_ROLE_ARN:?not set}
+source_profile = $source_profile
+region = $region
+EOF
+
+  local acct
+  for acct in "${MANAGED_ACCOUNTS[@]:?not set}"; do
+    printf '\n[profile xacc-%s]\nrole_arn = arn:aws:iam::%s:role/%s\nsource_profile = xacc-central\nregion = %s\n' \
+      "$acct" "$acct" "${XACC_CHILD_ROLE_NAME:-devops-cross-account-admin-child-role}" "$region"
+  done
 }
 
 ##

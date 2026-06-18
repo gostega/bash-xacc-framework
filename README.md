@@ -13,6 +13,26 @@ There are two main parts to this repository.
    - copy `xacc_library.sh` into your project, and `source` it. You'll then have the functions available to you.
    - Note: the xacc library includes a full set of logging and debugging library functions which you can also use.
 
+> ## ⚠️ Note for auditors (human or AI)
+>
+> **This repository is a library, not an application.** Its functions are public
+> API — they exist to be `source`d and called by *other* scripts, or copied in
+> via the compiled `xacc_library.sh`. The actual callers live in **other repos**
+> (e.g. the `aws-ec2-inventory` project), not here.
+>
+> Consequently:
+>
+> - **A function with no caller inside this repo is expected, not dead.** Absence
+>   of an in-repo call site is *not* evidence a function is unused. Do not flag
+>   library functions as dead code on that basis.
+> - **The bundled logging and debugging libraries are intended deliverables**, not
+>   accidental bloat. Consumers are meant to use them too (see point 2 above).
+> - **`compiler.sh` is load-bearing, not dead toolchain.** It bundles the library
+>   files into the single distributable `xacc_library.sh` (see [Compiling](#compiling)).
+>   There is deliberately no `main.sh` — this is a library, so there's no entrypoint.
+> - The exception: the **bootstrapper** (`bootstrap.sh`) *is* an application with a
+>   `main` flow and CLI flags. Its internal helpers follow normal dead-code rules.
+
 TODO:
 
 - [ ] separate versioning for the bootstrap script vs the xacc library.
@@ -58,6 +78,90 @@ High level steps:
 
 > Actually, there is a diagram which explains this. And a [confluence page](https://your-org.atlassian.net/wiki/your-docs-page).
 
+## Using ~/.aws/config to avoid re-pasting credentials
+
+The steps above require pasting credentials into the console for the central account,
+and again for each child account. Most of that pasting can be avoided, because the aws
+cli can chain role assumption natively via `~/.aws/config` (using `role_arn` and
+`source_profile`). That is the same central -> child assumption the `XACC` and `Assume*`
+functions do by hand, so we can let the cli do it instead.
+
+Importantly, this does not depend on the accounts sharing an AWS Organization, Control
+Tower, or SSO. The framework is built for exactly the case where they don't - for
+example an MSP managing client accounts that sit outside its own organisation. As long
+as you have credentials for an account, the bootstrapper can add a trust into the
+central account, and once that trust exists the cli can chain into it. How you obtain
+the credentials for the central account is entirely up to you: IAM access keys in
+`~/.aws/credentials`, an SSO profile, environment credentials, or an instance role all
+work the same way here.
+
+Note: this does not change anything about the roles, trust policies, or permissions
+created by the bootstrapper. The setup in AWS is identical. Only the way credentials
+are obtained on the client side changes, so the paste method continues to work as before.
+
+First, define the profile that authenticates you to the central account. This is the
+one part you write yourself, because it depends on how you authenticate. For accounts
+you hold IAM keys for (the MSP / non-Control-Tower case), that is just a profile in
+`~/.aws/credentials`:
+
+```ini
+[xacc-central-base]
+aws_access_key_id = AKIA....
+aws_secret_access_key = ....
+```
+
+If instead you are on AWS Identity Center (SSO), define an sso-backed profile with the
+same name; the rest below is unchanged:
+
+```ini
+[sso-session myorg]
+sso_start_url = https://myorg.awsapps.com/start
+sso_region = ap-southeast-2
+sso_registration_scopes = sso:account:access
+
+[profile xacc-central-base]
+sso_session = myorg
+sso_account_id = 111111111111
+sso_role_name = AWSAdministratorAccess
+```
+
+Then have the bootstrapper generate the rest of the chain from the accounts already
+listed in `bootstrap_accounts.env` (the central hop, plus one `xacc-<accountid>` profile
+per account, all pointing back at the `xacc-central-base` profile you just defined). It
+prints to stdout, so you can review it before appending:
+
+```bash
+bash bootstrap.sh --gen-aws-config                    # review the output
+bash bootstrap.sh --gen-aws-config >> ~/.aws/config   # append it once happy
+```
+
+If you named your central profile something other than `xacc-central-base`, pass it as
+an argument: `bash bootstrap.sh --gen-aws-config my-central-profile`.
+
+### Bootstrapping without re-pasting per account
+
+This replaces steps 3-7 above. Creating the child role still has to be done with
+credentials for each child account, but if you already have a profile per account (IAM
+keys, or an SSO profile), you can loop over those profiles rather than pasting each set
+in turn:
+
+```bash
+AWS_PROFILE=xacc-central-base bash bootstrap.sh --init
+for prof in client-a client-b client-c; do          # one profile per child account
+  AWS_PROFILE="$prof" bash bootstrap.sh --create-child-role
+done
+```
+
+### Normal use
+
+The generated `xacc-<accountid>` profiles chain central -> child on their own, so the
+`XACC` wrapper is no longer required (it's still there if you want it). Point `--profile`
+at the account you want:
+
+```bash
+aws --profile xacc-123456789012 ec2 describe-instances
+```
+
 ## Adding new accounts later
 
 1. Attach the policy to the central role using `bash bootstrap.sh --init --target $CHILDACCOUNTID`
@@ -72,7 +176,10 @@ High level steps:
 
 ## Testing
 
-Run `bash run-tests.sh` (currently only one test, testing the compiler)
+Run `bash run-tests.sh`. Tests live in `tests/`: the compiler test, the
+`GenerateAwsConfig` test, and `test_bootstrap_floci.sh` - an integration test that
+starts its own pinned Floci emulator and runs the bootstrap flow against it (skips if
+docker isn't available).
 
 ## Compiling
 
@@ -84,7 +191,70 @@ After making any changes, be sure to re-compile and commit the latest file to ve
 
 # References
 
+## Building your own least-privilege role
+
+The bootstrapper sets up **full-admin** cross-account roles (the child role trusts
+the central *role* and grants `*` on `*`). If your own script needs something
+narrower — e.g. a read-only inventory role — assemble it from the library
+primitives (`CreateRole`, `GetTrustPolicyJSON_*`, `GetPermsPolicyJSON_*`,
+`OutputToJson`) instead. Two patterns worth knowing:
+
+**1. Two trust-policy shapes.** Trust a *specific role/ARN* (tightest — use
+`GetTrustPolicyJSON_AllowAssumeRole_OneOrMoreArns`), or trust an *entire account
+root* and delegate the decision to that account's own IAM:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": { "AWS": "arn:aws:iam::<ACCOUNT_ID>:root" },
+      "Action": "sts:AssumeRole"
+    }
+  ]
+}
+```
+
+**2. A least-privilege permissions policy** (read-only EC2 inventory, a common
+alternative to full admin) — note `List*`/`Describe*` are safe, non-mutating:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Effect": "Allow", "Action": "ec2:List*",     "Resource": "*" },
+    { "Effect": "Allow", "Action": "ec2:Describe*", "Resource": "*" }
+  ]
+}
+```
+
+Feed either as the `--trust-policy-json` / `--perms-policy-json` argument to
+`CreateRole`, which handles staging the JSON to a file and the `aws iam` calls.
+
+**Running xacc/bootstrap from an EC2 instance?** Use `GetTrustPolicyJSON_EC2_Service`
+to mint the trust policy for the instance role (it allows `ec2.amazonaws.com` to
+assume the role). The instance then gets its credentials from IMDS, so you don't have
+to paste SSO creds and there are no long-lived keys lying around. That instance role
+becomes the principal that assumes the central xacc role. `CheckEC2Instance` is handy
+here too, for checking you're actually on the host you expect before doing anything.
+
 ## Robust 'import' (dotsource) example
+
+Why not simply `. xacc-library.sh` ?
+
+It's a long story. Suffice to say, I encountered many edge cases and each line in the below example was added to solve one.
+This example below is the result of finetuning and shoring up gaps over many many projects and is robust and designed to work
+simply and safely across a large variety of situations and setups. Reliability, safety, visibility are concerns addressed.
+Not all scripts are run ad hoc from someone's laptop, in their own time. Some are run as a scheduled task. Some only infrequently. Some across many systems. Some as one step in a critical incident response playbook for diagnosing or resolving high impact incidents. Some of those happen in the middle of the night when we are groggy or short of time. Therefore, we want our scripts to be as robust as possible. In any language, this requires a few extra lines to handle different things. In bash, we don't have a lot of the quality of life features of real languages, therefore the number of lines increases.
+
+Two largest class of problems this solves:
+1) our script is critical and mustn't fail, and the library we are sourcing isn't as important. We want to avoid the sourced library crashing our script.
+2) the sourced library is critical and our script mustn't continue to run without it. A dot sourcing import can 'succeed' while actually not really working. We want to know that the function we rely on, is present - before proceeding further. If not, exit safely and visibly.
+3) Clarity and visibility. Sometimes we inherit code, sometimes we have to go back to something we made 2 years ago and haven't touched, and figure out what is going on and what the heck is broken. I like to have nice well written logs to help me with this. You may not. That's ok.
+
+### tl;dr
+iykyk. The answer should be mostly self evident from reading the code.
 
 ```bash
 #####################################################

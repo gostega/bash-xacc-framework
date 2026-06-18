@@ -15,14 +15,14 @@
 #   1. Imports list of child accounts.
 #   2. Imports the xacc_library.sh of the specified version
 #   2. Uses your provided 'cross account admin' credentials to assume the central
-#      Controltower role e.g. 'devops-central-cross-account-admin'.
+#      account role e.g. 'devops-central-cross-account-admin'.
 #   3. Loops through each account.
 #     a. Uses the central role to assume the child role
 #     b. Runs your desired command in the account.
 #
 # Usage
 #   1. Check and update the variables in this script (CENTRAL_ACCOUNT_ID, MANAGED_ACCOUNTS)
-#   2. Get credentials for the central ControlTower account from your SSO provider and paste them into your terminal
+#   2. Get credentials for the central account and paste them into your terminal (from your SSO provider, an access key, or wherever you obtain them)
 #   3. Run the script
 #
 ##
@@ -56,7 +56,7 @@ MANAGED_ACCOUNTS=(
     123456789123 # example account id (tests on this will fail)
     333333333333 # RnD account ID
 )
-LOCAL_SESSION_NAME="arbitraryvalue" # the session name to use when running aws-inventory.sh locally with SSO creds.
+LOCAL_SESSION_NAME="arbitraryvalue" # the session name to use when running aws-inventory.sh locally with your own creds.
 
 ##
 # Optional import method (with hardcode fallbacks)

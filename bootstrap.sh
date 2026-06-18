@@ -595,6 +595,17 @@ OPTIONS
         to avoid cycling through the entire list of accounts.
         May ignore --limit in the future, for now it just takes precedence.
 
+    [--gen-aws-config [source-profile]]
+        Print ~/.aws/config profile blocks for the whole xacc role chain to stdout, one
+        'xacc-<accountid>' profile per managed account. The aws cli then chains the
+        central -> child assumption natively, so you can run
+        'aws --profile xacc-<accountid> <command>' without re-pasting credentials.
+        The source-profile (DEFAULT: xacc-central-base) is the profile that authenticates
+        you to the central account; you define it yourself however you authenticate (IAM
+        access keys, an SSO profile, environment credentials, an instance role). This does
+        not require the accounts to share an Organization, Control Tower, or SSO.
+        If you're happy with the output, append to your aws config:   bash $0 --gen-aws-config >> ~/.aws/config
+
     --version
         Print the current version.
 
@@ -707,6 +718,17 @@ while (( "$#" )); do
           exit 1
         fi
         ;;
+    # action flag
+    --gen-aws-config)
+        PARAM_GEN_AWS_CONFIG="TRUE"
+        # optional source-profile argument
+        if [ -n "$2" ] && [ "${2:0:1}" != "-" ]; then
+          PARAM_GEN_AWS_CONFIG_SOURCE_PROFILE=$2
+          shift 2
+        else
+          shift
+        fi
+        ;;
     --*=|-*) # unsupported flags
         1>&2 echo "Error: Unsupported flag $1"
         exit 1
@@ -728,6 +750,12 @@ fi
 # check for TestAllEC2Inv
 if [[ -n $PARAM_TESTALL ]]; then
   TestAll "$PARAM_BATCH_DEPTH"
+fi
+
+# check for gen-aws-config (writes config to stdout, logs to stderr)
+if [[ -n $PARAM_GEN_AWS_CONFIG ]]; then
+  GenerateAwsConfig "$PARAM_GEN_AWS_CONFIG_SOURCE_PROFILE"
+  exit $?
 fi
 
 # check for Init

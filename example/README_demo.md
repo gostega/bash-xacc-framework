@@ -1,6 +1,6 @@
 # How to use the demo
 
-1. Paste central Control Tower account admin credentials into the shell
+1. Paste admin credentials for the central account into the shell (from SSO, an access key, or wherever you obtain them)
 2. Run various commands
 3. Look at the code and code comments in the `demo.sh` for explanation on how to use the `xacc_library`
 
