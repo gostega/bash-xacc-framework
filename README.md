@@ -1,8 +1,19 @@
-# AWS Cross Account Administration Framework
+# bash-xacc-framework
 
-A framework for performing commands or configuration changes in bulk across multiple AWS accounts.
+AWS cross-account administration from bash: a framework for performing commands or configuration changes in bulk across multiple AWS accounts.
 
-Some more info, mostly diagrams: https://your-org.atlassian.net/wiki/your-docs-page
+```mermaid
+flowchart LR
+  you["You<br/>(any credentials for<br/>the central account)"] -->|sts:AssumeRole| central["central role<br/>(central account)"]
+  central -->|sts:AssumeRole| c1["child role<br/>account A"]
+  central -->|sts:AssumeRole| c2["child role<br/>account B"]
+  central -->|sts:AssumeRole| c3["child role<br/>account C"]
+```
+
+The central role trusts the admins listed in `in/bootstrap.env`, and holds one policy per
+child account allowing it to assume that account's child role. Each child role trusts the
+central role and has full admin in its own account. The accounts don't need to share an AWS
+Organization, Control Tower or SSO.
 
 There are two main parts to this repository.
 
@@ -53,12 +64,23 @@ TODO:
 ## First Steps
 
 1. Look at the `--help` flag which should print out a lot of useful info.
-2. Optionally, inspect the example in the ./demo folder. Or go look at the aws-ec2-inventory project, which actually utilises the xacc framework.
-   - Note: the aws-ec2-inventory project is a little complex, since it is actually creating its own 'framework' as well which it will then use to query multiple aws accounts. So it can be a little confusing.
-   - Normally, an admin might use the xacc library to do simpler one off tasks, for example a loop that loops through a few accounts and deletes all unassigned elastic IPs. Or something.
-3. Copy the `xacc_library.sh` file to your project and dot source it (`source` or `.`) into your script.
+2. Optionally, inspect the examples in the `./example` folder (`example/demo-simple.sh` is the shortest).
+   - Normally, an admin might use the xacc library to do simpler one off tasks, for example a loop that loops through a few accounts and deletes all unassigned elastic IPs.
+3. Download `xacc_library.sh` from the [latest release](https://github.com/gostega/bash-xacc-framework/releases/latest) (or build it with `make build`), copy it to your project and dot source it (`source` or `.`) into your script.
    1. For a very robust example of how to do this, see how the bootstrap.sh does it. The example import block will be included at the bottom of this README as well, for reference.
-4.
+4. Run a command in a child account:
+
+   ```bash
+   export XACC_CENTRAL_ACCOUNT_ID=111111111111
+   source ./xacc_library.sh
+   for account in 222222222222 333333333333; do
+     XACC --target "$account" --command "aws s3 ls"
+   done
+   ```
+
+   `XACC` assumes the central role in your shell (once - later calls find it already
+   assumed) and assumes each child role in a subshell, so the child role never replaces it.
+   To leave your shell's credentials untouched, call it as `result=$(XACC ...)`.
 
 # Bootstrapping
 
@@ -75,8 +97,7 @@ High level steps:
 5. Paste SSO creds for the first child account into the console
 6. Run `bash bootstrap.sh --create-child-role`
 7. Repeat steps 5 and 6 for each account.
-
-> Actually, there is a diagram which explains this. And a [confluence page](https://your-org.atlassian.net/wiki/your-docs-page).
+8. Back in the central account, check them: `bash bootstrap.sh --test <child-account-id>` for one, or `bash bootstrap.sh --test-all`. Both exit non-zero on failure.
 
 ## Using ~/.aws/config to avoid re-pasting credentials
 
@@ -169,25 +190,42 @@ aws --profile xacc-123456789012 ec2 describe-instances
 
 ## Removing deleted accounts
 
-1. Comment out or delete the account ID from `./in/accounts_xacc.env`
-2. Run through the full `--init` process (`bash bootstrap.sh --init`). This will remove the policies from the central role.
+1. Comment out or delete the account ID from `./in/bootstrap_accounts.env`
+2. Remove that account's policy from the central role. `--init` only adds policies, so do this by hand,
+   authenticated to the central account:
+
+   ```bash
+   aws iam delete-role-policy --role-name devops-cross-account-admin-central-role \
+     --policy-name devops-cross-account-admin_<ACCOUNTID>
+   ```
+
+   (The names are `XACC_CENTRAL_ROLE_NAME` and `BOOTSTRAP_CENTRAL_PERMS_POLICY_PREFIX` from your `bootstrap.env`.)
 
 # Development
 
+```sh
+make build   # bash -n on every script, then compile xacc_library.sh
+make lint    # shellcheck v0.10.0, warnings and errors (docker if available)
+make test    # run-tests.sh: every tests/test_*.sh
+make run     # bootstrap.sh --help
+```
+
 ## Testing
 
-Run `bash run-tests.sh`. Tests live in `tests/`: the compiler test, the
-`GenerateAwsConfig` test, and `test_bootstrap_floci.sh` - an integration test that
-starts its own pinned Floci emulator and runs the bootstrap flow against it (skips if
-docker isn't available).
+Run `make test` (or `bash run-tests.sh`). Tests live in `tests/`:
+
+- `test_library.sh` - unit tests for the library functions, with a stand-in `aws`. No AWS, no docker.
+- `test_gen_aws_config.sh` - `GenerateAwsConfig` output.
+- `test_compile.sh` - the compiler produces `xacc_library.sh`.
+- `test_bootstrap_floci.sh` - an integration test that starts its own pinned Floci emulator
+  and runs the whole bootstrap flow against it: `--init`, `--create-child-role`, `--test-all`
+  and both deletes. Without docker it exits 77, which the runner reports as skipped.
 
 ## Compiling
 
-Run `bash compiler.sh` which compiles the log & debug libraries, the generic helper functions, and the 'roles helper functions' into one script which is what users of the library will copy and import into their projects.
+`make build` runs `compiler.sh`, which compiles the log & debug libraries, the generic helper functions, and the 'roles helper functions' into one script, `xacc_library.sh`, which is what users of the library copy and import into their projects.
 
-The name of the compiled script is currently `xacc_library.sh` but the name can be set in `compile.env`.
-
-After making any changes, be sure to re-compile and commit the latest file to version control.
+The compiled file isn't committed. CI builds it and attaches it to each GitHub release.
 
 # References
 
@@ -306,8 +344,8 @@ Example `packagelock` contents:
 PROJECT_NAME="xacc_library"
 
 # versions of any libraries we import.
-DEBUG_LIB_VERSION=3.2.0 # the version of the debug library we're using.
-LOG_LIB_VERSION=3.10.1 # the version of the logging library we're using.
+DEBUG_LIB_VERSION=3.2.1 # the version of the debug library we're using.
+LOG_LIB_VERSION=3.10.3 # the version of the logging library we're using.
 
 # versions of tools we use
 TEST_FRAMEWORK_VERSION=2.2.0 # the version of the test framework. Doesn't affect operation of the main program but putting it here helps with visibility
@@ -373,3 +411,13 @@ $ ENV_LOGLEVEL=warn bash example/demo.sh --manual
 An error occurred (AccessDenied) when calling the AssumeRole operation: User: arn:aws:sts::333333333333:assumed-role/AWSReservedSSO_AWSAdministratorAccess_EXAMPLE/first.user@example.com is not authorized to perform: sts:AssumeRole on resource: arn:aws:iam::111111111111:role/devops-cross-account-admin-central-role
 ./example/demo.sh:175 | 2023-06-21_10:33:50 | ERR! | ManualMethod: Failed to assume the cross account admin central role. Cannot proceed.
 ```
+
+## History
+
+Code up to v1.8.1 (June 2023) is my own pre-AI work. Its commit history isn't published:
+the first commit here is v1.9.0 (June 2026), which adds AI-assisted changes on top of it,
+including removing company references (see the CHANGELOG). Later commits are AI-assisted.
+
+It uses two companion libraries of mine, bundled in `util/`:
+[bash-log-library](https://github.com/gostega/bash-log-library) and
+[bash-debug-library](https://github.com/gostega/bash-debug-library).
