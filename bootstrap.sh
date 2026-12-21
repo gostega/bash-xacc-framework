@@ -39,6 +39,142 @@ set -o pipefail
 # regardless of the caller's current working directory
 cd "$(dirname "${BASH_SOURCE[0]}")" || { 1>&2 echo "$0: cannot cd to script dir"; exit 1; }
 
+##
+# Help text. Defined first so that --help and --version work before any config exists.
+##
+__usage_xacc_bootstrap="
+NAME
+    Bootstrap AWS Cross Account Setup
+
+SYNOPSIS
+    This script bootstraps the cross account admin setup. See script comments for additional details.
+    It's recommended to run once first with --dry-run to check everything is as expected.
+    All commands are designed for idempotency (it doesn't hurt to run them multiple times).
+    Note: this is 'functional' idempotency (running it again won't break anything or throw an error)
+    rather than 'touch' idempotency (running it again doesn't make any changes).
+
+    These require pre-authentication with admin privs in the central account (or provide central account creds in ./credentials/central_account.env):
+      bash $0 --init [--limit <X>]
+      bash $0 --test-all [--limit <X>]
+      bash $0 --test <ACCOUNTID>
+      bash $0 --attach-central-perms-policy <CHILDACCOUNTID>
+      bash $0 --delete-central-role
+    These require pre-authentication with admin privs in the relevant child account:
+      bash $0 --create-child-role
+      bash $0 --delete-child-role
+    These need no credentials:
+      bash $0 --gen-aws-config [source-profile]
+      bash $0 --help | --version
+
+OPTIONS
+    --init|--create-central-role
+        Creates the central role. This command only needs to be run once.
+        1. Checks if central role exists
+        2. Creates if not (includes adding Trust policy)
+        3. Generates and attaches permissions policy for each child account
+        Supplemented by --limit and --target-child-account
+
+    --create-child-role
+        Create a child account role which trusts the central role and gives full admin in the child account
+        Must be run once for each child account.
+        Requires pre-existing authentication. Usually, this is done by copy-pasting the SSO
+        credentials into the environment prior to running this command.
+
+        ACTIONS:
+          Checks if child role exists.
+          If yes:
+            - tests the child role, if ./credentials/central_account.env exists and size is > 0
+          If not:
+          - Generates permissions policy for full admin rights
+          - Generates a trust policy for the central account ARN (which is a constant)
+        1.1 replace trust policy https://docs.aws.amazon.com/cli/latest/reference/iam/update-assume-role-policy.html
+        2.2. Create child role if not exist, trusting central arn, save resulting child arn
+
+    --test <ACCOUNTID>
+        Assume the central role, then the child role in ACCOUNTID, and run a read-only command there.
+        (--test --target-child-account <ACCOUNTID> also works.)
+
+    --test-all
+        --test for every managed account (honours --limit). Exits non-zero if any account fails.
+
+    --attach-central-perms-policy <CHILDACCOUNTID>
+        Attach the policy allowing the central role to assume the child role in CHILDACCOUNTID.
+        Usually done for you by --init.
+
+    --delete-central-role
+        Attempts to delete the role with name '${XACC_CENTRAL_ROLE_NAME:-devops-cross-account-admin-central-role}' in the currently authenticated account.
+        Obviously, to work properly this requires pre-auth into the central account, with appropriate privileges.
+        Note: the AWS CLI for deleting roles takes the role name as an argument, not the ARN.
+
+    --delete-child-role
+        Deletes the the role with name '${XACC_CHILD_ROLE_NAME:-devops-cross-account-admin-child-role}' in the currently authenticated account.
+        Obviously, to work properly this requires pre-auth into the child account, with appropriate privileges.
+        Note: the AWS CLI for deleting roles takes the role name as an argument, not the ARN.
+
+    [--limit|--batch-depth|--loop-depth]
+        Stop processing after the first X accounts. E.g. --limit 1 will process 1 child account then stop.
+        This flag supplements --init and --test-all
+        When running --init, the limit is on the policies attached to the central account.
+
+    [--dryrun|--dry-run]
+        Preview actions without actually doing them.
+        Supports
+          --init
+
+    [--target-child-account]
+        Only process for a specific child account. Most commonly used with --init, when adding a new AWS account,
+        to avoid cycling through the entire list of accounts.
+        May ignore --limit in the future, for now it just takes precedence.
+
+    [--gen-aws-config [source-profile]]
+        Print ~/.aws/config profile blocks for the whole xacc role chain to stdout, one
+        'xacc-<accountid>' profile per managed account. The aws cli then chains the
+        central -> child assumption natively, so you can run
+        'aws --profile xacc-<accountid> <command>' without re-pasting credentials.
+        The source-profile (DEFAULT: xacc-central-base) is the profile that authenticates
+        you to the central account; you define it yourself however you authenticate (IAM
+        access keys, an SSO profile, environment credentials, an instance role). This does
+        not require the accounts to share an Organization, Control Tower, or SSO.
+        If you're happy with the output, append to your aws config:   bash $0 --gen-aws-config >> ~/.aws/config
+
+    --version
+        Print the current version.
+
+EXIT CODES
+    0 on success. Non-zero if the action failed - including --test-all when any account fails.
+
+## Environment variables inherited from imported libraries (bash_log_library and bash_debug_library)
+
+  ENV_LOGLEVEL      [Default: 'error']      The level of logging to printout to the screen. Options [DEBUG|VERBOSE|INFO|WARN|ERROR]
+
+  ENV_LOGMODE       [Default: 'FULL']       The style in which to print logs. Options [FULL(*default)|MODERATE|MINIMAL|RAW]
+
+  ENV_DEBUGMODE     [Default: 'SIMPLE']     The style in which to print debug info. Options [ALL|HIGH|DETAIL(*default)|SIMPLE|LITE]
+
+  ENV_DEBUGLEVEL    [Default: 'debug1']     The depth of debug (verbosity) to printout. Options [debug1|debug2|debug3|debug4|debug5|debug6]
+                                            Use higher levels to get more info such as notification of leaving a function.
+                                            Levels 4-6 are extremely verbose and usually reserved for debugging the debug library itself.
+
+
+EXAMPLES
+  $ bash $0 --delete-child-role
+  .$0:276 | 2022-12-22_13:06:52 | INFO | DeleteChildRole: Role 'devops-cross-account-admin-child-role' doesn't exist in account 111111111111. Nothing to delete.
+
+For more detail see the README in the project repository.
+
+Report bugs or request improvements:    https://github.com/gostega/bash-xacc-framework/issues
+Script home page:                       https://github.com/gostega/bash-xacc-framework
+"
+
+
+# --help and --version need no config or credentials, so answer them before loading either
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help) 1>&2 echo "$__usage_xacc_bootstrap"; exit 0 ;;
+    --version) cat ./version; exit 0 ;;
+  esac
+done
+
 # output directories
 results_outdir="./out/results/"
 json_outdir="./out/json_policies"
@@ -67,7 +203,14 @@ CHILD_ARN_LIST_FILE="./child_arns.csv"
 ACCOUNTS_FILE="./in/bootstrap_accounts.env"
 source "$ACCOUNTS_FILE" || { echo "error sourcing $ACCOUNTS_FILE, check file exists."; exit 8; }
 declare -a MANAGED_ACCOUNTS
-MANAGED_ACCOUNTS=(${MANAGED_ACCOUNTS_XACC_DOTENV[*]:?not set})
+[[ ${#MANAGED_ACCOUNTS_XACC_DOTENV[@]} -gt 0 ]] || { echo "MANAGED_ACCOUNTS_XACC_DOTENV is empty or not set in $ACCOUNTS_FILE"; exit 8; }
+MANAGED_ACCOUNTS=("${MANAGED_ACCOUNTS_XACC_DOTENV[@]}")
+
+# One name for the child role. bootstrap.env calls it CHILD_ROLE_NAME and the library calls it
+# XACC_CHILD_ROLE_NAME; whichever is set wins, and both end up the same.
+XACC_CHILD_ROLE_NAME="${XACC_CHILD_ROLE_NAME:-${CHILD_ROLE_NAME:-devops-cross-account-admin-child-role}}"
+CHILD_ROLE_NAME="$XACC_CHILD_ROLE_NAME"
+export XACC_CHILD_ROLE_NAME
 
 #####################################################
 #                 I M P O R T S                     #
@@ -173,14 +316,17 @@ DeleteRole () {
 
   local rolename policyname
   rolename=${1:?"${FUNCNAME[0]} requires the name of the role to delete on \$1!"}
-  policyname=${2:?"${FUNCNAME[0]} requires the name of the policy to delete on \$2!"}
+  shift
+  # $2 onwards: the role's inline policies, all of which have to go before the role can
 
   # delete policies from the role first
   # https://awscli.amazonaws.com/v2/documentation/api/latest/reference/iam/delete-role-policy.html
-  local delete_policy_command
-  delete_policy_command="aws iam delete-role-policy --role-name ${rolename} --policy-name ${policyname}"
+  local policies_deleted="true"
+  for policyname in "$@"; do
+    DryRun "aws iam delete-role-policy --role-name ${rolename} --policy-name ${policyname}" || policies_deleted="false"
+  done
 
-  if DryRun "$delete_policy_command"; then
+  if [[ "$policies_deleted" == "true" ]]; then
     # policies deleted ok
 
     # delete the role
@@ -195,7 +341,8 @@ DeleteRole () {
     fi
   else
     # failed to delete policies
-    LogError "Failed to delete the policy off the role $rolename. Couldn't delete the role."
+    LogError "Failed to delete the policies off the role $rolename. Couldn't delete the role."
+    return 1
   fi
 }
 
@@ -209,19 +356,15 @@ DeleteChildRole () {
   [[ $(type -t "BashDebug") == function ]] && BashDebug "$*" # standard debug header for all functions
 
   # Check if the role exists first
-  if CheckRoleExists "$CHILD_ROLE_NAME"; then
+  if CheckRoleExists "$CHILD_ROLE_NAME" >/dev/null; then
 
-    # get the policies attached to the role
-    local json
-    json=$(aws iam list-role-policies --role-name ${CHILD_ROLE_NAME})
-
-    # convert from json to bash array
-    local list_of_policies
-    list_of_policies=$(echo $json | jq -r '.PolicyNames[]' | while IFS= read -r id; do arr+=("$id"); echo "${arr[@]}"; done; )
+    # get the inline policies on the role, one array member each
+    local -a list_of_policies
+    mapfile -t list_of_policies < <(aws iam list-role-policies --role-name "$CHILD_ROLE_NAME" | jq -r '.PolicyNames[]')
     LogVerb "List of policies: ${list_of_policies[*]}"
 
     # pass role name to the DeleteRole function to do the actual deletion
-    DeleteRole $CHILD_ROLE_NAME "${list_of_policies[@]}"
+    DeleteRole "$CHILD_ROLE_NAME" "${list_of_policies[@]}"
   else
     LogInfo "Role '$CHILD_ROLE_NAME' doesn't exist in account $(CheckAWSAuth). Nothing to delete."
   fi
@@ -236,17 +379,14 @@ DeleteCentralRole () {
   [[ $(type -t "BashDebug") == function ]] && BashDebug "$*" # standard debug header for all functions
 
   # Check if the role exists first
-  if CheckRoleExists "$XACC_CENTRAL_ROLE_NAME"; then
+  if CheckRoleExists "$XACC_CENTRAL_ROLE_NAME" >/dev/null; then
 
-    # get the policies attached to the role
-    local json
-    json=$(aws iam list-role-policies --role-name "$XACC_CENTRAL_ROLE_NAME")
-
-    local list_of_policies
-    list_of_policies=$(echo $json | jq -r '.PolicyNames[]' | while IFS= read -r id; do arr+=("$id"); echo "${arr[@]}"; done; )
+    # get the inline policies on the role (one per managed account), one array member each
+    local -a list_of_policies
+    mapfile -t list_of_policies < <(aws iam list-role-policies --role-name "$XACC_CENTRAL_ROLE_NAME" | jq -r '.PolicyNames[]')
     LogVerb "List of policies: ${list_of_policies[*]}"
     # pass role name to the DeleteRole function to do the actual deletion
-    DeleteRole "$XACC_CENTRAL_ROLE_NAME" "$list_of_policies"
+    DeleteRole "$XACC_CENTRAL_ROLE_NAME" "${list_of_policies[@]}"
   else
     LogInfo "Role '$XACC_CENTRAL_ROLE_NAME' doesn't exist in account $(CheckAWSAuth). Nothing to delete."
   fi
@@ -267,7 +407,7 @@ CreateCentralRole () {
     LogWarn "Current authenticated account ID is $current_account_id, please check that is correct."
 
     #-TRUST-#
-    policy_trust_these_staff=$(GetTrustPolicyJSON_AllowAssumeRole_OneOrMoreArns "${ADMIN_USER_ARNS[*]}")
+    policy_trust_these_staff=$(GetTrustPolicyJSON_AllowAssumeRole_OneOrMoreArns "${ADMIN_USER_ARNS[@]}")
 
     if central_role_arn=$(CreateRole --role-name "$XACC_CENTRAL_ROLE_NAME" --trust-policy-name "$BOOTSTRAP_CENTRAL_TRUST_POLICY_NAME" --trust-policy-json "$policy_trust_these_staff"); then
       export central_role_arn # export it in case we're sourcing the script instead of calling it from a parent script. Ideally, we'll be calling the functions from a parent
@@ -300,12 +440,12 @@ AttachPolicyToCentralRole () {
   ##
   local perms_policy_output_file
   perms_policy_output_dir="./out/json_policies"
-  mkdir -p $perms_policy_output_dir
+  mkdir -p "$perms_policy_output_dir"
   perms_policy_output_file="${perms_policy_output_dir}/perms_policy_${perms_policy_name:?"Please provide a perms policy name"}_${id}.json"
   # output the policy json to file to supply to --policy-document later
   if ! OutputToJson "$policy_assume_child_role_json" "$perms_policy_output_file"; then
     err="$?"
-    LogWarning "Some issue with outputting to json. Returning error code of $err"
+    LogWarn "Some issue with outputting to json. Returning error code of $err"
     return $err
   fi
 
@@ -359,6 +499,9 @@ AttachPoliciesToCentralRole () {
 
 ##
 # Create a child account role which trusts the central role and gives full admin in the child account
+# Returns 0 if the role exists (and, when tested, passed), 1 if creating it failed,
+# 2 if authenticated to the central account instead of a child, 3 for credential problems,
+# 5 if the role exists but the follow-up test failed.
 ##
 # shellcheck disable=SC2120
 CreateChildRole () {
@@ -413,6 +556,7 @@ CreateChildRole () {
       do_test="true"
     else
       LogError "Issue creating child role"
+      return 1
     fi
   fi
 
@@ -449,13 +593,16 @@ CreateChildRole () {
             else
               LogWarn "Test failed! This may not be fatal but may be due to (usually) a race condition (too soon after role creation) or sometimes invalid credentials in $credfile"
               LogWarn "May also be because you're adding a new child AWS account and didn't first run 'bash bootstrap.sh --init --target $current_account_id'"
-              LogWarn "If that's the case, remember to also add this new child account to ./in/accounts_xacc.env"
+              LogWarn "If that's the case, remember to also add this new child account to $ACCOUNTS_FILE"
+              return 5
             fi
           else
             # The supposedly recently created child role doesn't appear to exist yet
             LogWarn "aws wait for role exist failed. This may not necessarily indicate a problem with the setup. Check manually via the console."
           fi
-          return 2
+        else
+          LogWarn "The credentials in $credfile are for account $id, not the central account ($XACC_CENTRAL_ACCOUNT_ID). Not testing."
+          return 3
         fi
       else
         LogError "To test the child role assumption, need valid Central Account AWS credentials, those in $credfile were invalid"
@@ -485,11 +632,6 @@ Setup () {
 
   # check if we have aws creds available
   if ! id=$(CheckAWSAuth); then
-    # check auth before proceeding
-    if [[ "$id" != "${CENTRAL_ACCOUNT_ID}" ]]; then
-      LogError "This function is for actions within central account, but currently logged in account doesn't match $XACC_CENTRAL_ACCOUNT_ID"
-      return 1
-    fi
     LogError "AWS credentials missing or invalid. Please fix this then try again."
     return 1
   else
@@ -526,111 +668,6 @@ Setup () {
   fi
 }
 
-__usage_xacc_bootstrap="
-NAME
-    Bootstrap AWS Cross Account Setup
-
-SYNOPSIS
-    This script bootstraps the cross account admin setup. See script comments for additional details.
-    It's recommended to run once first with --dry-run to check everything is as expected.
-    All commands are designed for idempotency (it doesn't hurt to run them multiple times).
-    Note: this is 'functional' idempotency (running it again won't break anything or throw an error)
-    rather than 'touch' idempotency (running it again doesn't make any changes).
-
-    These require pre-authentication with admin privs in the central account (or provide central account creds in ./credentials/central_account.env):
-      bash $0 --init [--limit <X>]
-      bash $0 --test-all [--limit <X>]
-      bash $0 --test <ACCOUNTID>
-    These require pre-authentication with admin privs in the relevant child account:
-      bash $0 --delete-central-role
-      bash $0 --delete-child-role
-      bash $0 --attach-central-perms-policy <CHILDACCOUNTID>
-
-OPTIONS
-    --init|--create-central-role
-        Creates the central role. This command only needs to be run once.
-        1. Checks if central role exists
-        2. Creates if not (includes adding Trust policy)
-        3. Generates and attaches permissions policy for each child account
-        Supplemented by --limit and --target-child-account
-
-    --create-child-role
-        Create a child account role which trusts the central role and gives full admin in the child account
-        Must be run once for each child account.
-        Requires pre-existing authentication. Usually, this is done by copy-pasting the SSO
-        credentials into the environment prior to running this command.
-
-        ACTIONS:
-          Checks if child role exists.
-          If yes:
-            - tests the child role, if ./credentials/central_account.env exists and size is > 0
-          If not:
-          - Generates permissions policy for full admin rights
-          - Generates a trust policy for the central account ARN (which is a constant)
-        1.1 replace trust policy https://docs.aws.amazon.com/cli/latest/reference/iam/update-assume-role-policy.html
-        2.2. Create child role if not exist, trusting central arn, save resulting child arn
-
-    --delete-central-role
-        Attempts to delete the role with name '$XACC_CENTRAL_ROLE_NAME' in the currently authenticated account.
-        Obviously, to work properly this requires pre-auth into the central account, with appropriate privileges.
-        Note: the AWS CLI for deleting roles takes the role name as an argument, not the ARN.
-
-    --delete-child-role
-        Deletes the the role with name '$CHILD_ROLE_NAME' in the currently authenticated account.
-        Obviously, to work properly this requires pre-auth into the child account, with appropriate privileges.
-        Note: the AWS CLI for deleting roles takes the role name as an argument, not the ARN.
-
-    [--limit|--batch-depth|--loop-depth]
-        Stop processing after the first X accounts. E.g. --limit 1 will process 1 child account then stop.
-        This flag supplements --init and --test-all
-        When running --init, the limit is on the policies attached to the central account.
-
-    [--dryrun|--dry-run]
-        Preview actions without actually doing them.
-        Supports
-          --init
-
-    [--target-child-account]
-        Only process for a specific child account. Most commonly used with --init, when adding a new AWS account,
-        to avoid cycling through the entire list of accounts.
-        May ignore --limit in the future, for now it just takes precedence.
-
-    [--gen-aws-config [source-profile]]
-        Print ~/.aws/config profile blocks for the whole xacc role chain to stdout, one
-        'xacc-<accountid>' profile per managed account. The aws cli then chains the
-        central -> child assumption natively, so you can run
-        'aws --profile xacc-<accountid> <command>' without re-pasting credentials.
-        The source-profile (DEFAULT: xacc-central-base) is the profile that authenticates
-        you to the central account; you define it yourself however you authenticate (IAM
-        access keys, an SSO profile, environment credentials, an instance role). This does
-        not require the accounts to share an Organization, Control Tower, or SSO.
-        If you're happy with the output, append to your aws config:   bash $0 --gen-aws-config >> ~/.aws/config
-
-    --version
-        Print the current version.
-
-## Environment variables inherited from imported libraries (bash_log_library and bash_debug_library)
-
-  ENV_LOGLEVEL      [Default: 'error']      The level of logging to printout to the screen. Options [DEBUG|VERBOSE|INFO|WARN|ERROR]
-
-  ENV_LOGMODE       [Default: 'FULL']       The style in which to print logs. Options [FULL(*default)|MODERATE|MINIMAL|RAW]
-
-  ENV_DEBUGMODE     [Default: 'SIMPLE']     The style in which to print debug info. Options [ALL|HIGH|DETAIL(*default)|SIMPLE|LITE]
-
-  ENV_DEBUGLEVEL    [Default: 'debug1']     The depth of debug (verbosity) to printout. Options [debug1|debug2|debug3|debug4|debug5|debug6]
-                                            Use higher levels to get more info such as notification of leaving a function.
-                                            Levels 4-6 are extremely verbose and usually reserved for debugging the debug library itself.
-
-
-EXAMPLES
-  $ bash $0 --delete-child-role
-  .$0:276 | 2022-12-22_13:06:52 | INFO | DeleteChildRole: Role 'devops-cross-account-admin-child-role' doesn't exist in account 111111111111. Nothing to delete.
-
-For more detail see the README in the project repository.
-
-Report bugs or request improvements:    https://github.com/gostega/xacc-framework/issues
-Script home page:                       https://github.com/gostega/xacc-framework
-"
 
 #############################################################
 #   P A R S E   C O M M A N D L I N E   A R G U M E N T S   #
@@ -640,14 +677,11 @@ Script home page:                       https://github.com/gostega/xacc-framewor
 # above the line referencing them (Bash limitation)
 # Credit: Drew Stokes [https://drewstokes.com/bash-argument-parsing]
 # 'shift' keyword: # https://tldp.org/LDP/Bash-Beginners-Guide/html/sect_09_07.html
-PARAMS=""
 while (( "$#" )); do
   case "$1" in
-    -h|--help)
-        # shellcheck disable=SC1091
-        [[ -z "$__usage_xacc_bootstrap" ]] && { [[ -f ./usage ]] && . ./usage; } # __usage will already be present if compiled, so only try to source if it is empty
-        1>&2 echo "${__usage_xacc_bootstrap:-"No help text found! Create ./usage and populate with __usage=\"your text\""}"
-        exit 0
+    -h|--help|--version)
+        # answered at the top of the script, before any config was loaded
+        shift
         ;;
     # supplementary flag
     --dryrun|--dry-run)
@@ -660,7 +694,7 @@ while (( "$#" )); do
           PARAM_BATCH_DEPTH=$2
           shift 2
         else
-          1>&2 echo "${FUNCNAME[0]:-$0}: Error: Argument 1 (child account id) for $1 is missing. See --help for more details."
+          1>&2 echo "$0: Error: $1 needs a number of accounts. See --help for more details."
           exit 1
         fi
         ;;
@@ -688,8 +722,8 @@ while (( "$#" )); do
     # action flag
     --attach-central-perms-policy)
         if [ -n "$2" ] && [ "${2:0:1}" != "-" ]; then
-          PARAM_CHILD_ACCOUNT_ID=$2
-          AttachPolicyToCentralRole "${PARAM_CHILD_ACCOUNT_ID}"
+          # run after all flags are read, so that a --dry-run anywhere on the line applies
+          PARAM_ATTACH_CENTRAL_PERMS_POLICY=$2
           shift 2
         else
           1>&2 echo "${FUNCNAME[0]:-$0}: Error: Argument for $1 is missing. See --help for usage information."
@@ -698,11 +732,18 @@ while (( "$#" )); do
         ;;
     # action flag
     --test)
-          PARAM_TEST="TRUE"
+        PARAM_TEST="TRUE"
+        # optional account id; --target-child-account still works too
+        if [ -n "$2" ] && [ "${2:0:1}" != "-" ]; then
+          PARAM_CHILD_ACCOUNT_ID=$2
+          shift 2
+        else
           shift
+        fi
         ;;
     # action flag
     --test-all)
+        # shellcheck disable=SC2034 # read by TestSetup, in the library
         PARAM_NO_VERIFY="TRUE"
         ENV_LOGLEVEL="info"
         PARAM_TESTALL="TRUE"
@@ -733,23 +774,29 @@ while (( "$#" )); do
         1>&2 echo "Error: Unsupported flag $1"
         exit 1
         ;;
-    *) # preserve positional arguments
-        PARAMS="$PARAMS $1"
-        shift
+    *)
+        1>&2 echo "Error: Unexpected argument $1. See --help for usage information."
+        exit 1
         ;;
   esac
 done
-# set positional arguments in their proper place
-eval set -- "$PARAMS"
 
-# check for test param. Note that PARAM_CHILD_ACCOUNT_ID is now provided by --target
-if [[ -n $PARAM_TEST ]]; then
-  TestSetup "$PARAM_CHILD_ACCOUNT_ID"
+# The exit code is that of the last action that failed, so scripts and CI can tell
+rc=0
+
+# check for attach-central-perms-policy
+if [[ -n $PARAM_ATTACH_CENTRAL_PERMS_POLICY ]]; then
+  AttachPolicyToCentralRole "$PARAM_ATTACH_CENTRAL_PERMS_POLICY" || rc=$?
 fi
 
-# check for TestAllEC2Inv
+# check for test param. The account id comes from --test ID or --target
+if [[ -n $PARAM_TEST ]]; then
+  TestSetup "$PARAM_CHILD_ACCOUNT_ID" || rc=$?
+fi
+
+# check for TestAll
 if [[ -n $PARAM_TESTALL ]]; then
-  TestAll "$PARAM_BATCH_DEPTH"
+  TestAll "$PARAM_BATCH_DEPTH" || rc=$?
 fi
 
 # check for gen-aws-config (writes config to stdout, logs to stderr)
@@ -760,7 +807,7 @@ fi
 
 # check for Init
 if [[ -n $PARAM_INIT ]]; then
-  Setup "" # calling it with empty arg to keep shellcheck quiet
+  Setup "" || rc=$? # calling it with empty arg to keep shellcheck quiet
 fi
 
 # check for create child role
@@ -782,5 +829,6 @@ if [[ -n $PARAM_DELETE_CHILD_ROLE ]]; then
 fi
 
 LogInfo "End of script."
+exit $rc
 
 # End of script

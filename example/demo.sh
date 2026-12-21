@@ -47,16 +47,13 @@ export ENV_LOGLEVEL=${ENV_LOGLEVEL:-"info"}
 # Hard code method
 ##
 # The aws account id of the central account
-XACC_CENTRAL_ACCOUNT_ID="111111111111"
-# The profile name in ~/.aws/credentials [OPTIONAL]
-XACC_CENTRAL_ACCOUNT_AWS_PROFILE=
+export XACC_CENTRAL_ACCOUNT_ID="111111111111" # read by the library
 # A list of all AWS accounts which we care about for this script.
 declare -a MANAGED_ACCOUNTS
 MANAGED_ACCOUNTS=(
     123456789123 # example account id (tests on this will fail)
     333333333333 # RnD account ID
 )
-LOCAL_SESSION_NAME="arbitraryvalue" # the session name to use when running aws-inventory.sh locally with your own creds.
 
 ##
 # Optional import method (with hardcode fallbacks)
@@ -347,7 +344,13 @@ while (( "$#" )); do
     # action flag
     --test)
         PARAM_TEST="TRUE"
-        shift
+        # optional account id; --target-child-account still works too
+        if [ -n "$2" ] && [ "${2:0:1}" != "-" ]; then
+          PARAM_CHILD_ACCOUNT_ID=$2
+          shift 2
+        else
+          shift
+        fi
         ;;
     # action flag
     --test-all)
@@ -357,7 +360,7 @@ while (( "$#" )); do
     # supporting flag
     --target-child-account)
         if [ -n "$2" ] && [ "${2:0:1}" != "-" ]; then
-          PARAM_TARGET_CHILD_ACCOUNT=$2
+          PARAM_CHILD_ACCOUNT_ID=$2
           shift 2
         else
           1>&2 echo "Error: Argument 1 (child account id) for $1 is missing. See --help for more details."
