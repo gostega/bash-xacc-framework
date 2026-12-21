@@ -1,3 +1,26 @@
+## 1.11.0 - bugfix and quality release [2026-12-21]
+
+- meta: renamed to bash-xacc-framework, alongside bash-log-library and bash-debug-library. The project now lives at https://github.com/gostega/bash-xacc-framework
+
+- fix: [`bootstrap.sh`] a central role trusting two or more admins got a malformed trust policy (both ARNs in one principal string), which IAM rejects, so `--init` failed with the example config. Each admin is now its own principal.
+- fix: [`bootstrap.sh`] `--delete-central-role` failed whenever there was more than one managed account; it now deletes every inline policy, then the role. `--delete-child-role` likewise.
+- fix: [`XACC`] the documented `-t`, `-c` and `--target-account` flags weren't parsed, and `--no-verify` did nothing. Errors and `--help` now `return` instead of `exit`, which closed the interactive shell the library was sourced into. The command runs with a quoted `eval`, so redirects, pipes and escaped spaces work.
+- fix: [`AssumeRole`] a `--profile` given once stuck to every later call in the same shell. The already-assumed check never matched (it compared a role ARN with a session ARN), so it cost an API call each time and a second `XACC` in one shell tried to assume the central role from itself.
+- fix: [`CheckRoleExists`] reported a missing role as existing (with an empty ARN) in scripts without `pipefail`.
+- fix: [`CreateRole`] failed in a directory without `./out/results`; attached the permissions policy even when creating the role had failed; called `exit` on bad arguments.
+- fix: [`bootstrap.sh`] `--create-child-role` exited 0 when creating the role failed and 2 when its test passed. Exit codes are now documented in `--help`; `--test-all` exits non-zero when any account fails.
+- fix: [`bootstrap.sh`] `--test <ACCOUNTID>` and `--version` worked as documented only in the help text. `--help` and `--version` now work before any config exists. `--attach-central-perms-policy` honours a `--dry-run` given after it. Unexpected arguments are an error rather than silently ignored.
+- fix: [`TestSetup`] used a hardcoded child role name and region instead of `XACC_CHILD_ROLE_NAME` and `AWS_REGION`.
+- fix: [`example/demo.sh`] `--test --target-child-account ID` never passed the account on.
+- fix: the compiled library set a global `__usage` (help text from another project), overwriting the calling script's own. It is now `__usage_xacc_library`, describing this library.
+- dev: `run-tests.sh` ran only the first test file, passing the others to it as arguments, and counted a skipped test as passed. All `tests/test_*.sh` now run; a skip (exit 77) is reported as skipped.
+- dev: add `tests/test_library.sh`, unit tests with a stand-in `aws`, one check per bug above. The Floci test now uses two admins and covers both deletes.
+- dev: bundle bash-log-library 3.10.3 and bash-debug-library 3.2.1.
+- meta: add `Makefile` (`build`, `test`, `lint`, `run`, `release`), CI running lint and tests on every push, `AGENTS.md`, `spec.md` and `docs/design.md`. The release workflow checks the tag matches `./version`.
+- doc: README: replace the placeholder wiki links with a diagram, finish the first-steps example, correct the removing-accounts steps (`--init` doesn't remove policies), use a placeholder SSO permission-set id in example output.
+
+Upgrade: manual step - replace your copy of `xacc_library.sh` with the one attached to the release. Scripts that read the library's `__usage` variable should read `__usage_xacc_library`. No change to roles or policies already deployed.
+
 ## 1.10.0 - feature and dev release [2026-06-18]
 
 - feat: [`bootstrap.sh`, `roles_helper_functions.sh`] add `--gen-aws-config [source-profile]` (`GenerateAwsConfig`) to emit the central hop plus one `xacc-<accountid>` profile per managed account, so the aws cli chains the central -> child assumption natively and you don't re-paste credentials each time. Credential-source-agnostic: the `source-profile` you point it at can be IAM access keys, an SSO profile, env credentials, or an instance role — the accounts do not need to share an Organization, Control Tower, or SSO
