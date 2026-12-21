@@ -41,11 +41,15 @@ fi
 # PURPOSE
 #   This function contains logic to assume an aws role
 # INPUTS
-#   arn         the arn of the role to be assumed
-#   [profile]   profile name (must reside in ~/.aws/credentials) optional, only required when there is no default profile defined.
-#   [session]   an arbitrary label to identify the session
+#   -r|--role-arn       the arn of the role to be assumed
+#   [-p|--profile]      profile name (must reside in ~/.aws/credentials) optional, only required when there is no default profile defined.
+#   [-s|--session-name] an arbitrary label to identify the session
+#   [-n|--no-verify]    skip the get-caller-identity check after assuming
 # OUTPUTS
-#   fixme
+#   [env]     exports AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN for the assumed role
+# RETURN CODES
+#   0         the role is assumed (or already was)
+#   other     the aws cli's return code
 ##
 AssumeRole () {
   [[ $(type -t "BashDebug") == function ]] && BashDebug "$*" # standard debug header for all functions
@@ -66,185 +70,158 @@ AssumeRole () {
         with credentials in environment variables) and no profile is provided, AssumeRole will fail.
 
     [-s|--session-name 'string']
-        Optional string to use to use as a label for the session (DEFAULT: mysession-\$profile-$(GetSanitisedDatetime))
-
-    [-t|--target-account 'accountid']
-        [PLANNED] Optional target account in which the role resides. Mostly a sanity check
-
-    [-c|--command-to-run 'command to run']
-        [PLANNED] Optional command to run after assuming target role.
+        Optional string to use to use as a label for the session (DEFAULT: mysession-<profile>-<datetime>)
 
   "
   #############################################################
   #   P A R S E   C O M M A N D L I N E   A R G U M E N T S   #
   #############################################################
-  # Credit: Drew Stokes [https://drewstokes.com/bash-argument-parsing]
-  # 'shift' keyword: # https://tldp.org/LDP/Bash-Beginners-Guide/html/sect_09_07.html
-  PARAMS=""
+  # Everything here is local: AssumeRole is called repeatedly in one shell, and a value
+  # left over from an earlier call (a --profile, say) must not leak into the next one.
+  local desired_arn="" profile="" session="" no_verify=""
   while (( "$#" )); do
     case "$1" in
       -h|--help)
-          # shellcheck disable=SC1091
-          [[ -z "$__usage" ]] && { [[ -f ./usage ]] && . ./usage; } # __usage will already be present if compiled, so only try to source if it is empty
-          1>&2 echo "${__usage:-"No help text found! Create ./usage and populate with __usage=\"your text\""}"
-          [[ -z ${BASH_SOURCE[*]} ]] && exit 0 # only exit if we're inside a script, not if we're sourced (otherwise it kills our terminal)
+          1>&2 echo "$__usage"
           return 0
           ;;
       -n|--no-verify)
-          local PARAM_NO_VERIFY="TRUE"
+          no_verify="TRUE"
           shift
           ;;
-      -r|--role-arn)
+      -r|--role-arn|-p|--profile|-s|--session-name)
           if [ -n "$2" ] && [ "${2:0:1}" != "-" ]; then
-            PARAM_ARN_TO_ASSUME=$2
+            case "$1" in
+              -r|--role-arn) desired_arn=$2 ;;
+              -p|--profile) profile=$2 ;;
+              -s|--session-name) session=$2 ;;
+            esac
             shift 2
           else
-            1>&2 echo "Error: Argument for $1 is missing"
-            [[ -z ${BASH_SOURCE[*]} ]] && exit 1 # only exit if we're inside a script, not if we're sourced (otherwise it kills our terminal)
+            1>&2 echo "${FUNCNAME[0]}: Error: Argument for $1 is missing"
             return 1
           fi
           ;;
-      -p|--profile)
-          if [ -n "$2" ] && [ "${2:0:1}" != "-" ]; then
-            PARAM_PROFILE=$2
-            shift 2
-          else
-            1>&2 echo "Error: Argument for $1 is missing"
-            [[ -z ${BASH_SOURCE[*]} ]] && exit 1 # only exit if we're inside a script, not if we're sourced (otherwise it kills our terminal)
-            return 1
-          fi
-          ;;
-      -s|--session-name)
-          if [ -n "$2" ] && [ "${2:0:1}" != "-" ]; then
-            PARAM_SESSION_NAME=$2
-            shift 2
-          else
-            1>&2 echo "Error: Argument for $1 is missing"
-            [[ -z ${BASH_SOURCE[*]} ]] && exit 1 # only exit if we're inside a script, not if we're sourced (otherwise it kills our terminal)
-            return 1
-          fi
-          ;;
-      --*=|-*) # unsupported flags
-          1>&2 echo "${FUNCNAME[0]}: Error: Unsupported flag $1"
-          [[ -z ${BASH_SOURCE[*]} ]] && exit 1 # only exit if we're inside a script, not if we're sourced (otherwise it kills our terminal)
+      *)
+          1>&2 echo "${FUNCNAME[0]}: Error: Unsupported argument $1"
           return 1
-          ;;
-      *) # preserve positional arguments
-          PARAMS="$PARAMS $1"
-          shift
           ;;
     esac
   done
-  # set positional arguments in their proper place
-  eval set -- "$PARAMS"
 
-  # get values from environment or CLI
-  local desired_arn session profile
-  desired_arn=${PARAM_ARN_TO_ASSUME:?Please provide the arn of the role you wish to assume. See $__usage}
-  profile=${PARAM_PROFILE:-""} #:?Please provide the profile to use for assuming the role} # only necessary if not already authenticated (e.g. on an EC2 instance with role assigned, it is already authenticated)
-  session=${PARAM_SESSION_NAME:-"mysession-$profile-$(GetSanitisedDatetime)"} # arbitrary label
+  if [[ -z "$desired_arn" ]]; then
+    1>&2 echo "${FUNCNAME[0]}: Please provide the arn of the role you wish to assume (--role-arn). See --help"
+    return 1
+  fi
+  # profile is only necessary if not already authenticated (e.g. on an EC2 instance with a role assigned)
+  session=${session:-"mysession-${profile}-$(date +"%Y%m%dT%H%M%S")"} # arbitrary label
+
+  ##
+  # Check if the role is already assumed.
+  # get-caller-identity reports an assumed role as arn:aws:sts::ACCOUNT:assumed-role/NAME/SESSION,
+  # never in the arn:aws:iam::ACCOUNT:role/[PATH/]NAME form we're asked for, so compare the
+  # account and role name rather than the two strings.
+  ##
+  local current_arn
+  current_arn="$(aws sts get-caller-identity 2>/dev/null | jq -r .Arn)"
+  if [[ -n "$current_arn" ]] && [[ "$(RoleArnFromAssumedArn "$current_arn")" == "$(RoleArnWithoutPath "$desired_arn")" ]]; then
+    LogVerb "Already authenticated with $desired_arn"
+    return 0
+  fi
 
   ##
   # Assume the role
   ##
+  local -a command=(aws sts assume-role --role-arn "$desired_arn" --role-session-name "$session")
+  [[ -n "$profile" ]] && command+=(--profile "$profile")
+  LogVerbose "Calling command '${command[*]}'"
 
-  # Check if the role is already assumed
-  local current_role
-  current_role="$(aws sts get-caller-identity | jq .Arn -r)"
-  if [[ "$desired_arn" != "${current_role}" ]]; then
+  local json err=0
+  if json=$("${command[@]}"); then
+    export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+    AWS_ACCESS_KEY_ID=$(echo "$json" | jq -r .Credentials.AccessKeyId)
+    AWS_SECRET_ACCESS_KEY=$(echo "$json" | jq -r .Credentials.SecretAccessKey)
+    AWS_SESSION_TOKEN=$(echo "$json" | jq -r .Credentials.SessionToken)
 
-    # construct command
-    if [[ "$profile" != "" ]]; then
-        profileflag="--profile $profile"
-    fi
-    command="aws sts assume-role --role-arn $desired_arn --role-session-name $session $profileflag"
-    LogVerbose "Calling command '$command'"
-
-    # call the command
-    if json=$(eval $command); then
-      err=$?
-
-      # extract fields from json
-      keyid=$(echo "$json" | jq -r .Credentials.AccessKeyId)
-      key=$(echo "$json" | jq -r .Credentials.SecretAccessKey)
-      token=$(echo "$json" | jq -r .Credentials.SessionToken)
-
-      # echo keyid  $keyid >> temp.log # debugging
-      # echo key    $key >> temp.log # debugging
-      # echo token  $token >> temp.log # debugging
-
-      # export
-      export AWS_ACCESS_KEY_ID=$keyid
-      export AWS_SECRET_ACCESS_KEY=$key
-      export AWS_SESSION_TOKEN=$token
-
-      # verify
-      if [[ -z ${PARAM_NO_VERIFY^^} ]]; then # -z returns true when variable is empty or unset
-        LogVerb "aws sts assume-role command succeeded, but just double checking using get-caller-identity:"
-        1>&2 aws sts get-caller-identity || err=$?
-      fi
-    else
-        err=$?
+    # verify
+    if [[ -z "$no_verify" ]]; then
+      LogVerb "aws sts assume-role command succeeded, but just double checking using get-caller-identity:"
+      1>&2 aws sts get-caller-identity || err=$?
     fi
   else
-    LogVerb "Already authenticated with the $desired_arn"
-    return 0
+    err=$?
   fi
 
   return $err
 }
 
 ##
+# RoleArnFromAssumedArn
+#   Turns the arn of an assumed-role session into the arn of the role behind it:
+#   arn:aws:sts::123456789012:assumed-role/NAME/SESSION -> arn:aws:iam::123456789012:role/NAME
+#   Any other arn (a user, a role) is echoed back without its path.
+##
+RoleArnFromAssumedArn () {
+  local arn=${1:-}
+  if [[ "$arn" =~ ^arn:([^:]+):sts::([0-9]+):assumed-role/([^/]+)/ ]]; then
+    echo "arn:${BASH_REMATCH[1]}:iam::${BASH_REMATCH[2]}:role/${BASH_REMATCH[3]}"
+  else
+    RoleArnWithoutPath "$arn"
+  fi
+}
+
+##
+# RoleArnWithoutPath
+#   arn:aws:iam::123456789012:role/some/path/NAME -> arn:aws:iam::123456789012:role/NAME
+#   An assumed-role arn carries no path, so this is the form to compare it with.
+##
+RoleArnWithoutPath () {
+  local arn=${1:-}
+  if [[ "$arn" =~ ^(arn:[^:]+:iam::[0-9]+:role/).*/([^/]+)$ ]]; then
+    echo "${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+  else
+    echo "$arn"
+  fi
+}
+
+##
 # Function: XACC
-# Source:   aws-ec2-inventory
 # Purpose:  A wrapper to streamline running aws commands in managed accounts via role assumption.
-# Details:  Assumes the cross(X) ACCount (XACC) admin central role, then uses that to assume the cross accountchild role
-#           If successful, then runs the provided --command in the assumed child account.
-# Version:  0.1.0
+# Details:  Assumes the cross(X) ACCount (XACC) admin central role, then uses that to assume the cross account
+#           child role. If successful, it runs the provided --command in the assumed child account.
 # Dependencies:
-#   - AssumeRole
+#   - AssumeRole, AssumeXACCAdmin, AssumeXACCChild
 # Inputs:
-#   the account ID of the child account in which to run the command
-#   the command to run. See __usage for more detail.
-# Returns: (if no arguments)
+#   -t|--target the account ID of the child account in which to run the command
+#   -c|--command the command to run, as one quoted string. See __usage for more detail.
+# Returns:
 #  0 - if the role assumption and command completed successfully
-#  1 - otherwise
+#  otherwise the return code of whichever step failed
+# Side effects:
+#   The central role is assumed in the CALLING shell (its credentials are exported there), so a
+#   second XACC call in the same shell finds it already assumed. The child role is only ever
+#   assumed in a subshell, so it never replaces the central role. To leave the caller's
+#   credentials untouched altogether, call XACC in a subshell: result=$(XACC ...)
 ## Usage:
-# ~~Manual Subshell Mode~~
-#   result=$(XACC && 'aws ec2 describe-instances')
-#     This is possible but the XACC wrapper was written to avoid the limitations that are inherent in this method.
-#     Instead, use the Normal Method, below.
-#
-# ~~Normal Mode~~
-#  Call the function with the desire line of code as an argument (enclosed in quotes) e.g.
-#   XACC --child 3820973627 --command "aws ec2 describe-instances"
-#   XACC "aws ec2 some-command ""multi word echo statement""" < note additional escaping of quotes
-#   XACC "aws ec2 another-command param1 param2"
+#   XACC --target 123456789012 --command "aws ec2 describe-instances"
+#   XACC -t 123456789012 -c "aws s3 ls"
 #
 #  When working with nested quotation marks it's usually best to put the command in a separate variable first then quote it e.g.
-#   XACC "echo "hi there"" < this doesn't work - XACC receives multiple arguments
-#   quoted_string="my quoted string"
-#   command="aws ec2 some-command $quoted_string"
-#     then
-#   XACC $command < this doesn't work. XACC receives multiple arguments.
-#   XACC "$command" < this works
-#    or
-#   XACC "aws ec2 some-command "changed config" > /etc/somefile" # see Limitations
+#   command="aws ec2 describe-instances --filters 'Name=tag:Name,Values=my server'"
+#   XACC -t 123456789012 -c "$command"
 #
-# Limitations:
-#  - Normal mode doesn't work with < > redirectors without some modification See below notes on 'eval'
-#  - Normal mode doesn't work with space escaping e.g. "aws s3 ls my\ bucketname" without some modification. See below notes on 'eval'
+#  The command is run with eval, so redirects, pipes and escaped spaces work as they would if typed:
+#   XACC -t 123456789012 -c "aws s3 ls my\ bucket | grep 2026 > ./out/listing.txt"
 ##
 XACC () {
   # standard debug header for all functions
   [[ $(type -t "BashDebug") == function ]] && BashDebug "$*"
 
-
   local __usage
   __usage="
 
-    -t|--target-account|--child-account 'id'
-        The accound ID of the child account in you wish to run the command.
+    -t|--target|--target-account|--child-account 'id'
+        The account ID of the child account in which you wish to run the command.
 
     -c|--command 'quoted command'
         The command you wish to run in the child managed account.
@@ -253,124 +230,77 @@ XACC () {
         Indicate you do not wish to verify role assumption by checking 'aws sts get-caller-identity'
         Usually used in bulk scenarios where the extra second time saved is important.
 
-    [-p|--profile 'profile']
-        Optional profile to use to assume the role (must exist in ~/.aws/credentials). If not
-        already authenticated (e.g. on an EC2 instance with role assigned or in a terminal session
-        with credentials in environment variables) and no profile is provided, AssumeRole will fail.
-
-    [-s|--session-name 'string']
-        Optional string to use to use as a label for the session (DEFAULT: mysession-\$profile-$(GetSanitisedDatetime))
-
   "
-
-  # sub-function to print example usage
-  PrintUsage () {
-    # shellcheck disable=SC2089
-    1>&2 echo "$__usage"
-  }
 
   #############################################################
   #   P A R S E   C O M M A N D L I N E   A R G U M E N T S   #
   #############################################################
-  # if $1 is not present, just return 0 or 1 depending on ENV_DRYRUN value
-  [[ $# -eq 0 ]] && 1>&2 echo "Error: no arguments received." && return 1
-  # Credit: Drew Stokes [https://drewstokes.com/bash-argument-parsing]
-  # 'shift' keyword: # https://tldp.org/LDP/Bash-Beginners-Guide/html/sect_09_07.html
-  PARAMS=""
+  # Errors return rather than exit: this function is often called from an interactive
+  # shell the library was sourced into, and exit would close that shell.
+  [[ $# -eq 0 ]] && { LogError "${FUNCNAME[0]}: no arguments received. See ${FUNCNAME[0]} --help"; return 1; }
+  local target="" xacc_command="" no_verify=""
   while (( "$#" )); do
     case "$1" in
       -h|--help)
-        # shellcheck disable=SC1091
-        [[ -z "$__usage" ]] && { [[ -f ./usage ]] && . ./usage; } # __usage will already be present if compiled, so only try to source if it is empty
-        1>&2 echo "${__usage:-"No help text found! Create ./usage and populate with __usage=\"your text\""}"
-        exit 0
+        1>&2 echo "$__usage"
+        return 0
         ;;
       -n|--no-verify)
-        local PARAM_XACC_NO_VERIFY="TRUE"
+        no_verify="TRUE"
         shift
         ;;
-      --target|--child-account)
+      -t|--target|--target-account|--child-account)
         if [ -n "$2" ] && [ "${2:0:1}" != "-" ]; then
-          local PARAM_XACC_TARGET
-          PARAM_XACC_TARGET=$2
+          target=$2
           shift 2
         else
-          message="Error: Argument for $1 is missing"
-          if [[ $(type -t "LogError") == function ]]; then
-            LogError "$message"
-          else
-            1>&2 echo "$message"
-          fi
-          exit 1
+          LogError "${FUNCNAME[0]}: Argument for $1 is missing"
+          return 1
         fi
         ;;
-      --command)
+      -c|--command)
         if [ -n "$2" ] && [ "${2:0:1}" != "-" ]; then
-          local PARAM_XACC_COMMAND
-          PARAM_XACC_COMMAND=$2
+          xacc_command=$2
           shift 2
         else
-          message="Error: Argument for $1 is missing"
-          if [[ $(type -t "LogError") == function ]]; then
-            LogError "$message"
-          else
-            1>&2 echo "$message"
-          fi
-          exit 1
+          LogError "${FUNCNAME[0]}: Argument for $1 is missing"
+          return 1
         fi
         ;;
-      --*=|-*) # unsupported flags
-        message="Error: Unsupported flag $1"
-        if [[ $(type -t "LogError") == function ]]; then
-          LogError "$message"
-        else
-          1>&2 echo "$message"
-        fi
-        exit 1
-        ;;
-      *) # preserve positional arguments
-        PARAMS="$PARAMS $1"
-        shift
+      *)
+        LogError "${FUNCNAME[0]}: Unsupported argument $1. See ${FUNCNAME[0]} --help"
+        return 1
         ;;
     esac
   done
-  # set positional arguments in their proper place
-  eval set -- "$PARAMS"
+  [[ -n "$target" ]] || { LogError "${FUNCNAME[0]}: --target is required"; return 1; }
+  [[ -n "$xacc_command" ]] || { LogError "${FUNCNAME[0]}: --command is required"; return 1; }
 
+  [[ -z $XACC_QUIET ]] && LogVerbose "Running command: '$xacc_command'"
 
-  [[ $(type -t "LogVerbose") == function ]] && [[ -z $XACC_QUIET ]] && LogVerbose "Running command: '$PARAM_XACC_COMMAND'"
-  [[ $(type -t "LogVerbose") != function ]] && [[ -z $XACC_QUIET ]] && 1>&2 echo "Running command: '$PARAM_XACC_COMMAND'"
-
-  # Todo: add support for if admin role is already assumed.
+  local err return_message
   if AssumeXACCAdmin; then
     LogInfo "Successfully assumed central cross account admin role."
-    LogDebug "PARAM_NO_VERIFY='$PARAM_NO_VERIFY'"
-    [[ $PARAM_NO_VERIFY ]] || LogVerb "$(2>&1 aws sts get-caller-identity)"
+    [[ -n "$no_verify" ]] || LogVerbose "Checking identity...$(2>&1 aws sts get-caller-identity)"
 
-    ##
-    # Do any initial work
-    ##
-    [[ $PARAM_NO_VERIFY ]] || LogVerbose "Checking identity...$(2>&1 aws sts get-caller-identity)"
-
-    LogInfo "Processing child account '$PARAM_XACC_TARGET'"
-    LogInfo "Command to run: $PARAM_XACC_COMMAND"
+    LogInfo "Processing child account '$target'"
+    LogInfo "Command to run: $xacc_command"
 
     # Assume child role and run the command.
     # We run the child assume in a subshell to avoid losing our admin role
-    if return_message=$(AssumeXACCChild "$PARAM_XACC_TARGET" && eval $PARAM_XACC_COMMAND); then
-      LogInfo "Successfully ran $PARAM_XACC_COMMAND in account $PARAM_XACC_TARGET"
+    if return_message=$(AssumeXACCChild "$target" && eval "$xacc_command"); then
+      LogInfo "Successfully ran $xacc_command in account $target"
     else
-      err="$?"
-      LogError "Failed to run $PARAM_XACC_COMMAND in $PARAM_XACC_TARGET. Return code: '$?'. Details, if any: '$return_message'"
+      err=$?
+      LogError "Failed to run $xacc_command in $target. Return code: '$err'. Details, if any: '$return_message'"
       return $err
     fi
     printf '%s\n' "$return_message"
   else
-    err="$?"
+    err=$?
     LogError "Failed to assume the cross account admin central role. Cannot proceed."
-    return "$err"
+    return $err
   fi
-
 }
 
 ##
@@ -467,13 +397,15 @@ HERE
 
 }
 
-# Takes a bash array and returns it in json
+# Takes its arguments and returns them as the members of a json array (without the brackets):
+#   ArrayToJSON "${my_array[@]}"   ->   "a", "b", "c"
+# Pass the array expanded with [@]. With [*] in quotes the whole array arrives as ONE argument
+# and comes out as one json string.
 # Adapted from https://stackoverflow.com/a/26809278
-# Spaces NOT supported in array members but we don't need that since our users will be
-# in the format of an AWS arn which has no spaces.
 ArrayToJSON() {
   [[ $(type -t "BashDebug") == function ]] && BashDebug "$*" # standard debug header for all functions
 
+  local x
   while [ $# -gt 0 ]; do
     x=${1//\\/\\\\}
     echo -n \"${x//\"/\\\"}\"
@@ -491,9 +423,12 @@ ArrayToJSON() {
 GetTrustPolicyJSON_AllowAssumeRole_OneOrMoreArns() {
   [[ $(type -t "BashDebug") == function ]] && BashDebug "$*" # standard debug header for all functions
 
-  local arnlist
-  # shellcheck disable=SC2206 # no time to learn mapfile right now
-  arnlist=(${1:?"${FUNCNAME[0]} requires one or more arns as \$1!"})
+  # Accepts the arns as separate arguments, or as one space-separated string (the older calling
+  # style). Either way each arn becomes its own json string - joined into one string, IAM would
+  # read "arn1 arn2" as a single, malformed principal.
+  local -a arnlist
+  read -r -a arnlist <<< "$*"
+  [[ ${#arnlist[@]} -gt 0 ]] || { 1>&2 echo "${FUNCNAME[0]} requires one or more arns"; return 1; }
 
   local json
   json=$(cat << HERE
@@ -505,7 +440,7 @@ GetTrustPolicyJSON_AllowAssumeRole_OneOrMoreArns() {
             "Effect": "Allow",
             "Principal": {
                 "AWS": [
-                   $(ArrayToJSON "${arnlist[*]}")
+                   $(ArrayToJSON "${arnlist[@]}")
                 ]
             },
             "Action": [
@@ -538,7 +473,11 @@ CheckRoleExists() {
   rolename=${1:?"${FUNCNAME[0]} requires the name of the role to check as \$1!"}
 
   LogVerb "Checking if $rolename exists."
-  if role_arn=$(2>/dev/null aws iam get-role --role-name "$rolename" | jq .Role.Arn -r); then
+  # Two steps, not a pipe: without pipefail a pipe returns jq's status, and jq succeeds on
+  # empty input - so a missing role would read as an existing one with an empty arn.
+  local json role_arn
+  if json=$(2>/dev/null aws iam get-role --role-name "$rolename") \
+     && role_arn=$(jq -r .Role.Arn <<< "$json") && [[ -n "$role_arn" && "$role_arn" != "null" ]]; then
     LogVerb "Role '$rolename' already exists. Returning arn on stdout..."
     echo "$role_arn"
   else
@@ -559,6 +498,7 @@ CheckRoleExists() {
 OutputToJson() {
   [[ $(type -t "BashDebug") == function ]] && BashDebug "$*" # standard debug header for all functions
 
+  local perms_policy policy_output_file message
   perms_policy="${1:?"OutputToJson needs an argument"}"
   policy_output_file="${2:?"OutputToJson needs an an outputfilename as \$2"}"
 
@@ -567,8 +507,8 @@ OutputToJson() {
     return 67
   fi
 
-  echo "$perms_policy" > $policy_output_file
-  if [[ "$perms_policy" != "$(cat $policy_output_file)" ]]; then
+  echo "$perms_policy" > "$policy_output_file"
+  if [[ "$perms_policy" != "$(cat "$policy_output_file")" ]]; then
     message="Something went wrong - the policy we generated isn't matching what we wrote to $policy_output_file"
     [[ $(type -t "LogError") == function ]] && LogError "$message" || 1>&2 echo "$0: $message"
     return 66
@@ -599,7 +539,7 @@ OutputToJson() {
 CheckAWSAuth () {
   [[ $(type -t "BashDebug") == function ]] && BashDebug "$*" # standard debug header for all functions
 
-  local message
+  local message err current_account_id
   if message=$(2>&1 aws sts get-caller-identity); then
     LogDebug "aws sts get-caller-identity returned: $message"
     current_account_id=$(echo "$message" | jq .Account -r)
@@ -642,151 +582,91 @@ CheckAWSAuth () {
 CreateRole () {
   [[ $(type -t "BashDebug") == function ]] && BashDebug "$*" # standard debug header for all functions
 
-  local __version
-  __version="2.0.0"
-
   #############################################################
   #   P A R S E   C O M M A N D L I N E   A R G U M E N T S   #
   #############################################################
-  # Credit: Drew Stokes [https://drewstokes.com/bash-argument-parsing]
-  # 'shift' keyword: # https://tldp.org/LDP/Bash-Beginners-Guide/html/sect_09_07.html
-  PARAMS=""
+  # All local, and errors return rather than exit: see XACC for why.
+  local rolename="" perms_policy_json="" perms_policy_name="" trust_policy_json="" trust_policy_name=""
   while (( "$#" )); do
     case "$1" in
       -h|--help)
-          # shellcheck disable=SC1091
-          [[ -z "$__usage" ]] && { [[ -f ./usage ]] && . ./usage; } # __usage will already be present if compiled, so only try to source if it is empty
-          1>&2 echo "${__usage:-"No help text found! Create ./usage and populate with __usage=\"your text\""}"
-          exit 0
+          1>&2 echo "CreateRole --role-name NAME --trust-policy-name NAME --trust-policy-json JSON [--perms-policy-name NAME --perms-policy-json JSON]"
+          return 0
           ;;
-      # -d|--dryrun)
-      #     export ENV_DRYRUN=TRUE
-      #     shift
-      #     ;;
-      -r|--role-name)
+      -r|--role-name|--perms-policy-json|--perms-policy-name|--trust-policy-json|--trust-policy-name)
           if [ -n "$2" ] && [ "${2:0:1}" != "-" ]; then
-            PARAM_ROLENAME=$2
+            case "$1" in
+              -r|--role-name) rolename=$2 ;;
+              --perms-policy-json) perms_policy_json=$2 ;;
+              --perms-policy-name) perms_policy_name=$2 ;;
+              --trust-policy-json) trust_policy_json=$2 ;;
+              --trust-policy-name) trust_policy_name=$2 ;;
+            esac
             shift 2
           else
-            1>&2 echo "Error: Argument for $1 is missing"
-            exit 1
+            LogError "${FUNCNAME[0]}: Argument for $1 is missing"
+            return 1
           fi
           ;;
-      --perms-policy-json)
-          if [ -n "$2" ] && [ "${2:0:1}" != "-" ]; then
-            PARAM_PERMS_POLICY_JSON=$2
-            shift 2
-          else
-            1>&2 echo "Error: Argument for $1 is missing"
-            exit 1
-          fi
-          ;;
-      --perms-policy-name)
-          if [ -n "$2" ] && [ "${2:0:1}" != "-" ]; then
-            PARAM_PERMS_POLICY_NAME=$2
-            shift 2
-          else
-            1>&2 echo "Error: Argument for $1 is missing"
-            exit 1
-          fi
-          ;;
-      --trust-policy-json)
-          if [ -n "$2" ] && [ "${2:0:1}" != "-" ]; then
-            PARAM_TRUST_POLICY_JSON=$2
-            shift 2
-          else
-            1>&2 echo "Error: Argument for $1 is missing"
-            exit 1
-          fi
-          ;;
-      --trust-policy-name)
-          if [ -n "$2" ] && [ "${2:0:1}" != "-" ]; then
-            PARAM_TRUST_POLICY_NAME=$2
-            shift 2
-          else
-            1>&2 echo "Error: Argument for $1 is missing"
-            exit 1
-          fi
-          ;;
-      --version)
-          # echo the version of the program. this is defined at the top of the file if compiled
-          [[ -n $__version ]] && echo "$__version"
-          exit 0
-          ;;
-      --*=|-*) # unsupported flags
-          1>&2 echo "Error: Unsupported flag $1"
-          exit 1
-          ;;
-      *) # preserve positional arguments
-          PARAMS="$PARAMS $1"
-          shift
+      *)
+          LogError "${FUNCNAME[0]}: Unsupported argument $1"
+          return 1
           ;;
     esac
   done
-  # set positional arguments in their proper place
-  eval set -- "$PARAMS"
+  [[ -n "$rolename" ]] || { LogError "${FUNCNAME[0]}: --role-name is required"; return 1; }
+  [[ -n "$trust_policy_name" ]] || { LogError "${FUNCNAME[0]}: --trust-policy-name is required"; return 1; }
+  [[ -n "$trust_policy_json" ]] || { LogError "${FUNCNAME[0]}: --trust-policy-json is required"; return 1; }
 
   ##
   # Stage the trust policy file
+  # (the aws command needs a physical file and cannot take the json on the commandline)
   ##
-  # setup folders
-  json_outdir="./out/json_policies"
-  test -d "$json_outdir" || mkdir -p "${json_outdir}"
-  # temporary staging filenames (the aws command needs a physical file sadly and cannot take json on the commandline)
-  trust_policy_output_file=${trust_policy_output_file:-"${json_outdir}/trust_policy_${PARAM_TRUST_POLICY_NAME:?"Please provide a trust policy name"}.json"}
-  # output the policy json to supply to --policy-document later
-  if ! OutputToJson "$PARAM_TRUST_POLICY_JSON" "$trust_policy_output_file"; then
-    return $?
-  fi
+  local json_outdir="./out/json_policies" results_outdir="./out/results"
+  mkdir -p "$json_outdir" "$results_outdir"
+  local trust_policy_output_file="${json_outdir}/trust_policy_${trust_policy_name}.json"
+  OutputToJson "$trust_policy_json" "$trust_policy_output_file" || return $?
 
   ##
   # Create the role using the trust policy json file
   ##
-  # TODO: logic to check if role already exists
-  command="aws iam create-role --role-name $PARAM_ROLENAME --assume-role-policy-document file://$trust_policy_output_file"
-  LogInfo "Attempting '$command'"
-  # gather the response in a variable to stop the operation pausing (only applies on successful creation - aws returns some json describing the new role)
-  response=$(eval $command ) #2>"./out/errors/role-setup_${PARAM_ROLENAME}_$current_account_id.log")
+  local -a command=(aws iam create-role --role-name "$rolename" --assume-role-policy-document "file://$trust_policy_output_file")
+  LogInfo "Attempting '${command[*]}'"
+  # gather the response in a variable to stop the operation pausing (aws returns some json describing the new role)
+  local response err current_account_id new_role_arn
+  response=$("${command[@]}")
   err=$?
   current_account_id=${account_id:-$(aws sts get-caller-identity | jq .Account -r)}
-  new_role_arn="arn:aws:iam::$current_account_id:role/$PARAM_ROLENAME"
+  new_role_arn="arn:aws:iam::$current_account_id:role/$rolename"
 
   # output the results to json (for future review or troubleshooting)
-  echo "$response" > "./out/results/${PARAM_ROLENAME}_${current_account_id}.json"
-  # and output stdout (for use by other functions on the pipeline)
-  if [[ $err -eq 0 ]]; then
-    echo "$new_role_arn"
+  echo "$response" > "${results_outdir}/${rolename}_${current_account_id}.json"
+  if [[ $err -ne 0 ]]; then
+    LogError "Failed to create role '$rolename' (aws returned $err). Not attaching a permissions policy."
+    return $err
   fi
+  # output the arn on stdout (for use by other functions on the pipeline)
+  echo "$new_role_arn"
 
   ##
   # Attach the inline permissions policy to the role
   ##
-  if [[ -n $PARAM_PERMS_POLICY_NAME ]]; then
-
-    ##
-    # Stage the permissions policy file
-    ##
-    # setup folders
-    json_outdir="./out/json_policies"
-    test -d "$json_outdir" || mkdir -p "${json_outdir}"
-    perms_policy_output_file=${perms_policy_output_file:-"${json_outdir}/perms_policy_${PARAM_PERMS_POLICY_NAME:?"Please provide a perms policy name"}.json"}
-    # output the policy json to file to supply to --policy-document later
-    if ! OutputToJson "$PARAM_PERMS_POLICY_JSON" "$perms_policy_output_file"; then
-      err="$?"
-      LogWarning "Some issue with outputting to json. Returning error code of $err"
+  if [[ -n $perms_policy_name ]]; then
+    local perms_policy_output_file="${json_outdir}/perms_policy_${perms_policy_name}.json"
+    if ! OutputToJson "$perms_policy_json" "$perms_policy_output_file"; then
+      err=$?
+      LogWarn "Some issue with outputting to json. Returning error code of $err"
       return $err
     fi
 
-    # attach the permissions policy
-    LogInfo "Attaching policy $PARAM_PERMS_POLICY_NAME to role $PARAM_ROLENAME"
+    LogInfo "Attaching policy $perms_policy_name to role $rolename"
     LogVerbose "Policy json:\n $(cat "$perms_policy_output_file")"
-    command="aws iam put-role-policy --role-name $PARAM_ROLENAME --policy-name $PARAM_PERMS_POLICY_NAME --policy-document file://$perms_policy_output_file"
-    LogInfo "Attempting '$command'"
-    eval $command #2>"./out/errors/attach_policy_${PARAM_ROLENAME}_$current_account_id.log"
+    command=(aws iam put-role-policy --role-name "$rolename" --policy-name "$perms_policy_name" --policy-document "file://$perms_policy_output_file")
+    LogInfo "Attempting '${command[*]}'"
+    "${command[@]}"
   else
-    LogInfo "$0: No policy name provided, not attaching a permissions policy. This is normal in situations where you wish to attach a policy later."
+    LogInfo "No policy name provided, not attaching a permissions policy. This is normal in situations where you wish to attach a policy later."
   fi
-
 }
 
 
@@ -905,20 +785,25 @@ EOF
 TestSetup () {
   [[ $(type -t "BashDebug") == function ]] && BashDebug "$*" # standard debug header for all functions
 
-  local target_account_id_to_test child_role_arn
-  target_account_id_to_test=${1:?"${FUNCNAME[0]} requires the id of the target account \$1!. Did you forget --target-child-account VALUE?"}
+  local target_account_id_to_test central_role_arn child_role_arn region
+  target_account_id_to_test=${1:-}
+  if [[ -z "$target_account_id_to_test" ]]; then
+    LogError "${FUNCNAME[0]} requires the id of the account to test. Did you forget --test ACCOUNTID?"
+    return 1
+  fi
 
   # construct the arns based on the information we know (we can do this because
   # we always name the role the same in each child account, so the only differece is the account IDs)
   central_role_arn=${XACC_CENTRAL_ROLE_ARN:?not set}
-  child_role_arn="arn:aws:iam::${target_account_id_to_test}:role/devops-cross-account-admin-child-role"
+  child_role_arn="arn:aws:iam::${target_account_id_to_test}:role/${XACC_CHILD_ROLE_NAME:?not set}"
+  region="${AWS_REGION:-${AWS_DEFAULT_REGION:-ap-southeast-2}}"
 
   # check if we have credentials and that they're valid (doesn't check permissions)
   if [[ -z $PARAM_NO_VERIFY ]]; then
     LogVerbose "Checking AWS credentials..."
     if ! id=$(CheckAWSAuth); then
       LogError "AWS credentials missing or invalid (possibly expired)."
-      exit 2
+      return 2
     fi
   fi
 
@@ -938,14 +823,14 @@ TestSetup () {
       LogInfo "Successfully assumed child role. "
       if [[ -z $PARAM_NO_VERIFY ]]; then
         # call aws ec2 command for each account
-        command="aws ec2 describe-instances --region ap-southeast-2"
-        # echo $command # debugging
-        LogInfo "Running '$command' to test child role configuration..."
-        if json=$(eval "$command"); then
-          LogVerb "$(echo "$json" | jq .KEYS)"
+        local -a command=(aws ec2 describe-instances --region "$region")
+        local json
+        LogInfo "Running '${command[*]}' to test child role configuration..."
+        if json=$("${command[@]}"); then
+          LogVerb "$(echo "$json" | jq '.Reservations | length') reservations found"
           LogInfo "Successfully ran command as child role $child_role_arn"
         else
-          LogWarn "Successfully assumed child role but failed to run command '$command' as role $child_role_arn. This may not be fatal - check your setup."
+          LogWarn "Successfully assumed child role but failed to run command '${command[*]}' as role $child_role_arn. This may not be fatal - check your setup."
           return 0
         fi
       fi
@@ -960,7 +845,8 @@ TestSetup () {
 }
 
 ##
-# Loops through the list of managed accounts and runes TestSetup on each one
+# Loops through the list of managed accounts and runs TestSetup on each one
+# Returns 0 if every account passed, 1 if any failed, 2 if not authenticated to the central account
 ##
 # shellcheck disable=SC2120
 TestAll () {
@@ -972,26 +858,25 @@ TestAll () {
 
   LogVerb "Checking that we are authenticated with central account before starting..."
   LogVerb "Note: central account ID must be set in XACC_CENTRAL_ACCOUNT_ID. This is not optional."
-  local id child_account_id
+  local id child_account_id result failures=0
   if id=$(CheckAWSAuth); then
     if [[ "$id" != "${XACC_CENTRAL_ACCOUNT_ID:?Please set this variable at the top of your script.}" ]]; then
       LogError "Current credentials are for account: '$id'. Please authenticate with central account ($XACC_CENTRAL_ACCOUNT_ID) creds for this test."
+      return 2
     else
       LogVerb "Success - current authenticated account ($id) matches central account ID ($XACC_CENTRAL_ACCOUNT_ID)"
       # loop through each managed account
       local i=0
       for child_account_id in "${MANAGED_ACCOUNTS[@]:?notset}"; do
         LogDebug "Start processing on $child_account_id"
-        local previous_loglevel=${ENV_LOGLEVEL}
-        export ENV_LOGLEVEl=warn
-        if result=$(2>&1 ENV_LOGLEVEL=warn TestSetup "$child_account_id"); then # we have to run TestSetup in a subshell so that it doesn't override the assumed central role in this shell
+        # TestSetup runs in a subshell so that it doesn't override the assumed central role in this shell
+        if result=$(2>&1 ENV_LOGLEVEL=warn TestSetup "$child_account_id"); then
           LogInfo "$child_account_id Passed"
-          LogVerbose "result messages (if any): '$result"
         else
           LogError "$child_account_id Failed"
-          LogVerbose "result messages (if any): '$result"
+          (( ++failures ))
         fi
-        export ENV_LOGLEVEL=$previous_loglevel
+        LogVerbose "result messages (if any): '$result'"
 
         (( ++i ))
         # exit loop if we've reached the required depth
@@ -1002,8 +887,11 @@ TestAll () {
           fi
         fi
       done
+      LogInfo "$i tested, $failures failed."
+      [[ $failures -eq 0 ]] || return 1
     fi
   else
     LogError "AWS credentials missing or invalid (maybe expired)"
+    return 2
   fi
 }
