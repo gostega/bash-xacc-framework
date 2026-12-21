@@ -57,7 +57,7 @@ __version=${COMPILED_VERSION:-$(cat ./version && 1>&2 echo "from ./version")}
 ##
 # We check for PROJECT_VERSION first because it can sometimes be set in ./packagelock instead of ./version
 # -n is equivalent to ! -z i.e. not empty
-[[ -n ${PROJECT_VERSION} ]] && version_of_target_for_compiling=${PROJECT_VERSION} || version_of_target_for_compiling=$(cat ./version > /dev/null || echo "version not found!")
+[[ -n ${PROJECT_VERSION} ]] && version_of_target_for_compiling=${PROJECT_VERSION} || version_of_target_for_compiling=$(cat ./version 2>/dev/null || echo "version-not-found")
 
 hash=$(git rev-parse --short HEAD)
 
@@ -81,10 +81,7 @@ echo "COMPILED_VERSION=$(cat ./version)"
 echo ""; } >> "$endfilename"
 
 # colours
-blue="\e[0;94m"
-yellow="\e[0;33m"
 green="\e[0;92m"
-red="\e[0;91m"
 resetcolour="\e[0m"
 
 # echo scripts
