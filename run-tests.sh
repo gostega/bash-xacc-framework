@@ -27,8 +27,10 @@ set -o pipefail
 default_test_set="all"
 
 # for tests that take a long time to complete
+# (one array member per file: a quoted "tests/*" would arrive as ONE entry, and bash would run
+# the first file with the others as its arguments)
 tests_long=(
-  "tests/*"
+  tests/test_*.sh
 )
 # quick ones
 tests_quick=(
@@ -43,7 +45,6 @@ num_total=${#tests_all[@]}
 blue="\e[0;94m"
 green="\e[0;92m"
 red="\e[0;91m"
-yellow="\e[0;33m"
 resetcolour="\e[0m"
 purple="\e[0;35m"
 ##
@@ -97,7 +98,9 @@ cleanup () {
 # Run the test files we're interested in
 ##
 num_fails=0
+num_skipped=0
 EXIT_CODE=0
+SKIP_CODE=77 # a test exits with this when it can't run here (e.g. no docker); counted as skipped, not passed
 
 # check if we've received a list of tests on the CLI
 if [[ "$1" ]]; then
@@ -126,7 +129,19 @@ for test in "${tests[@]}"; do
     if [[ -f ${test_array[0]} ]]; then
       echo -e "${blue}$0: Running $test${resetcolour}"
       # shellcheck disable=SC2086 # I want it to split up the commands in this case, because some test files take an argument.
-      bash $test
+      if bash $test; then
+        :
+      else
+        rc=$?
+        if [[ $rc -eq $SKIP_CODE ]]; then
+          echo -e "${purple}$0: skipped $test${resetcolour}"
+          (( ++num_skipped ))
+        else
+          echo -e "${red}$0: failed $test (exit $rc)${resetcolour}"
+          (( ++num_fails ))
+          EXIT_CODE=$rc
+        fi
+      fi
     else
       echo -e "${blue}$0:${resetcolour} ${red}file not found:${resetcolour} ${test_array[0]}"
       ((num_fails++))
@@ -139,7 +154,8 @@ if [[ $EXIT_CODE != 0 ]]; then
   echo -e "${red}$0: $num_fails of $num_tests tests failed.${resetcolour}"
   exit $EXIT_CODE
 else
-  skipped=$((num_total - num_tests))
-  echo -e "${blue}$0:${green} $num_tests of $num_tests passed $([[ $skipped -eq 0 ]] || echo "${purple}")($skipped skipped).${resetcolour}"
+  not_selected=$((num_total - num_tests))
+  passed=$((num_tests - num_skipped))
+  echo -e "${blue}$0:${green} $passed of $num_tests passed $([[ $num_skipped -eq 0 && $not_selected -eq 0 ]] || echo "${purple}")($num_skipped skipped, $not_selected not selected).${resetcolour}"
   exit 0
 fi

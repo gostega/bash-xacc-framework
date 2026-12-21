@@ -22,7 +22,7 @@
 #   exactly how the real framework switches accounts (swap the env credentials).
 #
 # PREREQS: docker, aws cli v2 (reads AWS_ENDPOINT_URL natively), jq.
-#   If docker isn't available, the test SKIPS (exits 0) rather than failing.
+#   If docker isn't available, the test SKIPS (exits 77, which run-tests.sh counts as skipped) rather than failing.
 #
 # USAGE:
 #   bash run-tests.sh tests/test_bootstrap_floci.sh
@@ -95,7 +95,6 @@ as () { local acct=$1; shift; AWS_ACCESS_KEY_ID=$acct aws --cli-connect-timeout 
 TMPD=$(mktemp -d)
 MANAGED_FILES=("./in/bootstrap.env" "./in/bootstrap_accounts.env" "./credentials/central_account.env" "./child_arns.csv")
 declare -a BACKED_UP CREATED
-FIXTURES_INSTALLED=0
 STARTED_FLOCI=0
 
 cleanup () {
@@ -121,7 +120,7 @@ backup () {
 ##
 if ! command -v docker >/dev/null 2>&1; then
   echo -e "${blue}$0: SKIP - docker not available, cannot start Floci.${reset}"
-  exit 0
+  exit 77
 fi
 
 echo -e "${blue}== starting Floci ($FLOCI_IMAGE) on :$FLOCI_PORT ==${reset}"
@@ -131,7 +130,7 @@ if docker run -d --rm --name "$FLOCI_CONTAINER" -p "$FLOCI_PORT:4566" "$FLOCI_IM
   STARTED_FLOCI=1
 else
   echo -e "${blue}$0: SKIP - could not start $FLOCI_IMAGE (port $FLOCI_PORT busy, or bad tag?).${reset}"
-  exit 0
+  exit 77
 fi
 
 # wait for readiness
@@ -142,7 +141,7 @@ for (( i=1; i<=30; i++ )); do
 done
 if [[ "$ready" != "1" ]]; then
   echo -e "${blue}$0: SKIP - Floci did not become ready on :$FLOCI_PORT within 30s.${reset}"
-  exit 0
+  exit 77
 fi
 
 ##
@@ -158,7 +157,7 @@ if [[ "$seen_central" != "$CENTRAL" || "$seen_child" != "${CHILDREN[0]}" ]]; the
   echo    "  A 12-digit AWS_ACCESS_KEY_ID should resolve to that account id; this image didn't."
   echo    "  Floci honours it in sts get-caller-identity only from v1.5.21+ - use FLOCI_IMAGE to"
   echo    "  pin a newer tag (default is floci/floci:1.5.25)."
-  exit 0
+  exit 77
 fi
 
 ##
@@ -170,7 +169,7 @@ mkdir -p ./in ./credentials
 
 cat > ./in/bootstrap.env <<EOF
 XACC_CENTRAL_ACCOUNT_ID="$CENTRAL"
-ADMIN_USER_ARNS=( "arn:aws:iam::${CENTRAL}:root" )
+ADMIN_USER_ARNS=( "arn:aws:iam::${CENTRAL}:root" "arn:aws:iam::${CENTRAL}:user/second-admin" )
 XACC_CENTRAL_ROLE_NAME="$CENTRAL_ROLE_NAME"
 XACC_CENTRAL_ROLE_ARN="arn:aws:iam::\${XACC_CENTRAL_ACCOUNT_ID}:role/\${XACC_CENTRAL_ROLE_NAME}"
 BOOTSTRAP_CENTRAL_PERMS_POLICY_PREFIX="devops-cross-account-admin"
@@ -191,7 +190,6 @@ EOF
 # keep the central creds file absent so CreateChildRole skips its own self-test
 # (we exercise assumption separately via --test-all below)
 rm -f ./credentials/central_account.env
-FIXTURES_INSTALLED=1
 
 # record the temporary fixtures in the log so everything is in one place
 echo
@@ -217,6 +215,14 @@ npol=$(as "$CENTRAL" iam list-role-policies --role-name "$CENTRAL_ROLE_NAME" 2>/
 [[ "${npol:-0}" -ge "${#CHILDREN[@]}" ]] \
   && ok "central role has a policy per child ($npol >= ${#CHILDREN[@]})" \
   || no "central role policy count is ${npol:-0}, expected >= ${#CHILDREN[@]}"
+
+# Two admins must become two principals. Joined into one string ("arn1 arn2") IAM rejects
+# the policy; Floci accepts it, so check the shape here rather than rely on an error.
+nprin=$(as "$CENTRAL" iam get-role --role-name "$CENTRAL_ROLE_NAME" 2>/dev/null \
+  | jq -r '.Role.AssumeRolePolicyDocument | if type == "string" then fromjson else . end | .Statement[0].Principal.AWS | if type == "array" then length else 1 end' 2>/dev/null)
+[[ "$nprin" == "2" ]] \
+  && ok "central role trusts both admins as separate principals" \
+  || no "central role trust has ${nprin:-?} principal(s), expected 2"
 
 ##
 # 2. --create-child-role  (once per child account, switching account via the access key)
@@ -245,6 +251,29 @@ if AWS_ACCESS_KEY_ID=$CENTRAL ENV_LOGLEVEL=info bash ./bootstrap.sh --test-all; 
 else
   echo "  INFO: --test-all exited non-zero (expected if the emulator doesn't enforce/remap auth)"
 fi
+
+##
+# 4. --delete-child-role and --delete-central-role. The central role carries one inline
+#    policy per child, and deleting it used to fail as soon as there was more than one.
+##
+c="${CHILDREN[0]}"
+echo -e "${blue}== --delete-child-role (child $c) ==${reset}"
+if AWS_ACCESS_KEY_ID=$c ENV_LOGLEVEL=$BL bash ./bootstrap.sh --delete-child-role; then
+  ok "child $c: --delete-child-role exited 0"
+else
+  no "child $c: --delete-child-role exited $?"
+fi
+as "$c" iam get-role --role-name "$CHILD_ROLE_NAME" >/dev/null 2>&1 \
+  && no "child $c: child role still exists" || ok "child $c: child role deleted"
+
+echo -e "${blue}== --delete-central-role (central $CENTRAL, ${npol:-?} policies) ==${reset}"
+if AWS_ACCESS_KEY_ID=$CENTRAL ENV_LOGLEVEL=$BL bash ./bootstrap.sh --delete-central-role; then
+  ok "--delete-central-role exited 0"
+else
+  no "--delete-central-role exited $?"
+fi
+as "$CENTRAL" iam get-role --role-name "$CENTRAL_ROLE_NAME" >/dev/null 2>&1 \
+  && no "central role still exists" || ok "central role deleted"
 
 ##
 # Summary
