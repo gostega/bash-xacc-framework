@@ -3,19 +3,38 @@
 ##
 # Name:         Bash Debug Library
 # Description:  for assisting debugging advanced scripts
-# Version:      3.2.0
-# Maintainance: https://gitlab.com/Gostega/bash_debug_library
+# Version:      3.2.1
+# Maintainance: https://github.com/gostega/bash-debug-library
 # Author:       James Tuson
 # Contributors:
 #
-# Usage:
+# ## USAGE
+#
+# # Adding to your own script:
 #  1. source the bash_debug_library.sh at the top of your script (see demo.sh for an example).
 #     Tip: the bash_log_library will already source the debug library from the current folder, if present, so no need to do it twice.
 #  2. Call "BashDebug" as the first line in each of your functions (it will work outside of functions but won't be as meaningful)
 #     Note: if you want your script not to throw "BashDebug: command not found" errors when running without the debug library present,
 #           copy the FunctionExists function and use this line:
 #     FunctionExists "BashDebug" && BashDebug (or: declare -F "BashDebug" > /dev/null && BashDebug)
-# Notes:
+#
+# # Using from parent script/end user perspective:
+#   ENV_DEBUGMODE:
+#       Set your desired default debugmode (optional)
+#       ALL       will print everything 'PrintTable', 'SimpleStackTrace' and 'DetailedStackTrace' - very verbose
+#       HIGH      prints both detailed and simple stack trace
+#       DETAIL    prints only detailed stack trace (function tree). 'lite' mode is not invoked when in 'detail' because they mostly overlap.
+#       SIMPLE    prints lite mode + only simple stack trace
+#       LITE      prints a single line with function name + any args received. Useful for seeing entries and exits from functions (place a BashDebug call at the start and end of each function).
+#   ENV_DEBUGLEVEL:
+#       Set your desired default debug verbosity (optional)
+#       debug1    default.
+#       debug2
+#       debug3
+#       debug4-7  extremely verbose. reveals inner workings of the debug library. Originally designed for debugging the debug library itself.
+#
+# ## NOTES
+#
 #   ${FUNCNAME}    an array containing the function names for the calling stack. When called without an index, returns the current function name
 #                  note: this is 'source' if the script is sourced and the line of code is outside of a function)
 #   ${BASH_SOURCE} an array containing the script names for the calling stack. When called without an index, returns the file name of the script containing the current line of code.
@@ -41,7 +60,7 @@ db_resetcolour="\e[0m"
 #   when checking output in tests, we want the test to only read output that was designed to be read in a script
 #   i.e. 'stdout'
 echoerr () {
-    blue="\e[0;94m"
+    db_blue="\e[0;94m"
     db_resetcolour="\e[0m"
     1>&2 echo -e "${db_blue}$*${db_resetcolour}"
 }
@@ -189,7 +208,7 @@ function SimpleStackTrace {
     [[ $OFFSET ]] && offset=$OFFSET # OFFSET, if present, overrides any defaults
     [[ "${ENV_DEBUGLEVEL^^}" =~ "DEBUG" && ! $ENV_DEBUGLEVEL < "debug6" ]] && echoerr "debug6: ${FUNCNAME[0]}: resulting 'offset' after calculations: $offset" # should be -vvv
 
-    blue="\e[0;94m"
+    db_blue="\e[0;94m"
     db_resetcolour="\e[0m"
     if [[ -t 1 ]]; then
         # only do this if we're running in a terminal because it breaks jq output by adding ansi colour codes

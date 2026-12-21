@@ -6,8 +6,8 @@
 PROJECT_NAME="xacc_library"
 
 # versions of any libraries we import.
-DEBUG_LIB_VERSION="3.2.0" # the version of the debug library we're using.
-LOG_LIB_VERSION="3.10.2" # the version of the logging library we're using.
+DEBUG_LIB_VERSION="3.2.1" # the version of the debug library we're using.
+LOG_LIB_VERSION="3.10.3" # the version of the logging library we're using.
 
 # versions of tools we use
 TEST_FRAMEWORK_VERSION="2.2.0" # the version of the test framework. Doesn't affect operation of the main program but putting it here helps with visibility

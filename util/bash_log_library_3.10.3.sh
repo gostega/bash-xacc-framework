@@ -2,14 +2,13 @@
 
 ##
 # Function:     Log
-# Version:      see './version' file in this project. 3.10.1
-# Changelog:    now maintained in gitlab > library/bash/bash_log_library/CHANGELOG.md
+# Version:      see './version' file in this project. 3.10.3
+# Changelog:    see CHANGELOG.md at https://github.com/gostega/bash-log-library
 # Description:  Reasonably advanced bash logging library. Has several useful features such as
-# Output looks like: scriptname.sh | passedloglevel | message
+# Output looks like: ./scriptname.sh:linenumber | timestamp | LOGLEVEL | function: message
 ## SETUP:
-# 1. source the log script (source ./log_function.sh)
-# 2. call InitLog
-# 3. (optional) paste the PREAMBLE BLOCK
+# 1. source the log script (source ./bash_log_library_X.Y.Z.sh) - InitLog runs automatically since 3.5.0
+# 2. (optional) paste the PREAMBLE BLOCK
 ## USAGE:
 #   Log $passedloglevel $message
 # OR
@@ -44,7 +43,7 @@ STDERR=">&2"
 DEFAULT_OUTLEVEL="$STDERR"
 DEFAULT_LOGMODE=${DEFAULT_LOGMODE:-"full"}
 LOCAL_SCRIPT_PATH=$(dirname "${BASH_SOURCE[0]}") # added LOCAL_ prefix to avoid overriding parent script variable of the same name
-DEBUG_LIB_VERSION="${DEBUG_LIB_VERSION:-"3.1.0"}" # take value from commandline or parent script, default to 3.1.0 otherwise
+DEBUG_LIB_VERSION="${DEBUG_LIB_VERSION:-"3.2.1"}" # take value from commandline or parent script, default to 3.2.1 otherwise
 REVEAL_SOURCE_SCRIPTS=${REVEAL_SOURCE_SCRIPTS:-"false"} # take value from commandline or parent script, default to false otherwise
 ENV_LOGLEVEL=${ENV_LOGLEVEL:-"error"} # have to default to error to account for compiled situations when parent script might running in quiet mode.
 ENV_COLOUR=${ENV_COLOUR:-"true"}
